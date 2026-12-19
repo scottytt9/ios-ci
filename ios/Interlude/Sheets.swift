@@ -12,71 +12,70 @@ struct RoomPage: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var code = ""
     @State private var draft = ""
-    @State private var network = RoomNetwork()
-    @AppStorage("interlude-room-relay") private var relayEndpoint = ""
-    @AppStorage("interlude-voice-host-key") private var voiceHostingKey = ""
+    @State private var joining = false
+    @State private var copied = false
+    @FocusState private var enteringCode: Bool
     @AppStorage("interlude-friend-volume") private var friendVolume = 1.0
     @State private var working = false
     @State private var error = ""
 
     var body: some View {
         Form {
-                Section { Text(room.state.label) }
                 if room.state == .idle || room.state == .disconnected {
                     Section {
-                        TextField("Display name", text: $room.displayName).textContentType(.nickname)
-                            .textInputAutocapitalization(.words)
-                        Button("Create invite") { run { try await room.begin(network: network, relayEndpoint: relayEndpoint, voiceHostingKey: voiceHostingKey) } }
-                            .buttonStyle(.borderedProminent)
-                            .disabled(WatchRoom.clean(room.displayName, limit: 32).isEmpty)
-                        codeEntry("4-character code or full invite")
-                        Button("Join room") { run { try await room.begin(network: network, invitation: code); code = "" } }
-                            .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || WatchRoom.clean(room.displayName, limit: 32).isEmpty)
-                    }.disabled(working)
+                        VStack(spacing: 18) {
+                            Image(systemName: "person.2.fill").font(.largeTitle).foregroundStyle(Color.accentColor)
+                            if joining {
+                                Text("Enter room code").font(.title2.bold())
+                                TextField("ABCD", text: $code)
+                                    .font(.system(size: 36, weight: .bold, design: .monospaced))
+                                    .tracking(8).multilineTextAlignment(.center)
+                                    .keyboardType(.asciiCapable).textInputAutocapitalization(.characters)
+                                    .autocorrectionDisabled().focused($enteringCode)
+                                    .padding(.vertical, 12).background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 12))
+                                    .accessibilityLabel("Four-character room code")
+                                    .onChange(of: code) { _, value in code = String(RoomRelay.normalize(value).prefix(4)) }
+                                    .submitLabel(.join).onSubmit { join() }
+                                    .onAppear { enteringCode = true }
+                                Button { join() } label: { Text("Join room").frame(maxWidth: .infinity) }
+                                    .buttonStyle(.borderedProminent).disabled(!RoomRelay.valid(code))
+                                Button("Back") { joining = false; code = ""; room.close() }.buttonStyle(.borderless)
+                            } else {
+                                Text("Watch with a friend").font(.title2.bold())
+                                Text("Play, pause and chat in sync.").foregroundStyle(.secondary)
+                                Button { copied = false; room.begin() } label: {
+                                    Label("Create room", systemImage: "plus").frame(maxWidth: .infinity)
+                                }.buttonStyle(.borderedProminent)
+                                Button { joining = true } label: {
+                                    Text("Join room").frame(maxWidth: .infinity)
+                                }.buttonStyle(.bordered)
+                            }
+                            if room.state == .disconnected {
+                                Text(room.roomNotice).font(.footnote).foregroundStyle(.secondary)
+                            }
+                        }.frame(maxWidth: .infinity).multilineTextAlignment(.center).controlSize(.large).padding(.vertical, 18)
+                    }
+                } else if room.state == .connecting {
+                    Section { ProgressView(room.hosts ? "Creating room…" : "Joining room…").frame(maxWidth: .infinity) }
+                } else if room.state == .waiting {
                     Section {
-                        DisclosureGroup("Advanced network settings") {
-                            TextField("Room relay (workers.dev)", text: $relayEndpoint).textInputAutocapitalization(.never)
-                                .autocorrectionDisabled().keyboardType(.URL)
-                            if !relayEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                SecureField("Voice hosting key", text: $voiceHostingKey).textInputAutocapitalization(.never)
-                            }
-                            if relayEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                Toggle("Same Wi-Fi only", isOn: $network.lan)
-                            }
-                            if relayEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !network.lan {
-                                TextField("TURN server (optional)", text: $network.relay).textInputAutocapitalization(.never).autocorrectionDisabled()
-                                if !network.relay.isEmpty {
-                                    TextField("TURN username", text: $network.username).textInputAutocapitalization(.never)
-                                    SecureField("TURN password", text: $network.password)
-                                }
-                            }
-                        }
+                        VStack(spacing: 18) {
+                            Text("Your room code").font(.headline)
+                            Text(room.code).font(.system(size: 50, weight: .bold, design: .monospaced))
+                                .tracking(8).textSelection(.enabled).minimumScaleFactor(0.6).lineLimit(1)
+                            Text("Waiting for your friend…").foregroundStyle(.secondary)
+                            HStack {
+                                ShareLink(item: room.code) { Label("Share", systemImage: "square.and.arrow.up") }
+                                    .buttonStyle(.borderedProminent)
+                                Button {
+                                    UIPasteboard.general.string = room.code
+                                    copied = true
+                                } label: { Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") }
+                                    .buttonStyle(.bordered)
+                            }.controlSize(.large)
+                            Text("One guest · Valid for 10 minutes").font(.footnote).foregroundStyle(.secondary)
+                        }.frame(maxWidth: .infinity).padding(.vertical, 18)
                     }
-                }
-                if !room.code.isEmpty && !room.connected {
-                    Section(room.hosts ? "Invite" : "Reply") {
-                        if room.code.count == 4 {
-                            Text(room.code).font(.largeTitle.monospaced().bold()).textSelection(.enabled)
-                            Text("One guest · Expires in 10 minutes").font(.footnote)
-                        }
-                        ShareLink(item: room.code) { Label(room.hosts ? "Share invite" : "Share reply", systemImage: "square.and.arrow.up") }
-                        Button(room.hosts ? "Copy invite" : "Copy reply", systemImage: "document.on.document") {
-                            UIPasteboard.general.string = room.code
-                        }
-                        if room.code.hasPrefix("INTERLUDE-R3:") {
-                            Button("Copy invite for older versions") {
-                                do { UIPasteboard.general.string = try RoomRelay.compatibleInvite(room.code) }
-                                catch { self.error = error.localizedDescription }
-                            }
-                        }
-                    }
-                }
-                if room.state == .invite {
-                    Section("Friend’s reply") {
-                        codeEntry("Reply code")
-                        Button("Connect") { run { try await room.accept(code); code = "" } }
-                            .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }.disabled(working)
                 }
                 if room.connected {
                     voiceSection
@@ -99,14 +98,17 @@ struct RoomPage: View {
                             }
                     }
                 }
-                if room.state != .idle {
-                    Section { Button("Leave room", role: .destructive) { room.close(); code = ""; error = "" } }
+                if room.state != .idle && room.state != .disconnected {
+                    Section { Button("Leave room", role: .destructive) { room.close(); joining = false; code = ""; error = "" } }
                 }
                 if !error.isEmpty { Section { Text(error).foregroundStyle(.orange) } }
         }
         .navigationTitle("Watch Together")
         .navigationBarTitleDisplayMode(.inline)
         .onAppear { applyVoiceVolume(friendVolume) }
+        .onChange(of: room.connected) { _, connected in
+            if connected { joining = false; code = ""; error = "" }
+        }
         .onChange(of: friendVolume) { _, value in applyVoiceVolume(value) }
     }
 
@@ -199,21 +201,10 @@ struct RoomPage: View {
         if room.chat(draft) { draft = "" }
     }
 
-    private func codeEntry(_ title: String) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack {
-                Text(title)
-                Spacer()
-                PasteButton(payloadType: String.self) { values in
-                    if let pasted = values.first { code = String(pasted.prefix(24_000)) }
-                }
-                .labelStyle(.iconOnly)
-            }
-            TextField(title, text: $code, axis: .vertical)
-                .lineLimit(1...3).font(.caption.monospaced())
-                .textInputAutocapitalization(.never).autocorrectionDisabled()
-                .accessibilityLabel(title)
-        }
+    private func join() {
+        guard RoomRelay.valid(code) else { return }
+        enteringCode = false
+        room.begin(invitation: code)
     }
 
     private func run(_ operation: @escaping () async throws -> Void) {

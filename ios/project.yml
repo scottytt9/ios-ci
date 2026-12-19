@@ -5,15 +5,12 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.0.3"
-    CURRENT_PROJECT_VERSION: "15"
+    MARKETING_VERSION: "1.0.4"
+    CURRENT_PROJECT_VERSION: "16"
 packages:
   LiveKit:
     url: https://github.com/livekit/client-sdk-swift.git
     exactVersion: 2.19.0
-  WebRTC:
-    url: https://github.com/stasel/WebRTC.git
-    exactVersion: 150.0.0
 targets:
   Interlude:
     type: application
@@ -34,8 +31,6 @@ targets:
     dependencies:
       - package: LiveKit
         product: LiveKit
-      - package: WebRTC
-        product: WebRTC
       - framework: Vendor/MobileVLCKit.xcframework
         embed: true
       - framework: Vendor/InterludeCoreFFI.xcframework

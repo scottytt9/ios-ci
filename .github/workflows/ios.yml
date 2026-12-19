@@ -79,7 +79,6 @@ jobs:
           mkdir -p "$RUNNER_TEMP/ipa/Payload"
           ditto "$RUNNER_TEMP/Interlude-build/Build/Products/Release-iphoneos/Interlude.app" "$RUNNER_TEMP/ipa/Payload/Interlude.app"
           lipo "$RUNNER_TEMP/ipa/Payload/Interlude.app/Interlude" -verify_arch arm64
-          lipo "$RUNNER_TEMP/ipa/Payload/Interlude.app/Frameworks/WebRTC.framework/WebRTC" -verify_arch arm64
           lipo "$RUNNER_TEMP/ipa/Payload/Interlude.app/Frameworks/MobileVLCKit.framework/MobileVLCKit" -verify_arch arm64
           ditto -c -k --keepParent "$RUNNER_TEMP/ipa/Payload" "$RUNNER_TEMP/ipa/Interlude-iOS.ipa"
           unzip -tq "$RUNNER_TEMP/ipa/Interlude-iOS.ipa"

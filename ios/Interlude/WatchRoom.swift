@@ -1,25 +1,5 @@
 import Observation
 import Foundation
-import WebRTC
-
-struct RoomNetwork {
-    var lan = false
-    var relay = ""
-    var username = ""
-    var password = ""
-
-    func servers() throws -> [RTCIceServer] {
-        if lan { return [] }
-        let base = [RTCIceServer(urlStrings: ["stun:stun.l.google.com:19302"])]
-        let url = relay.trimmingCharacters(in: .whitespacesAndNewlines)
-        if url.isEmpty { return base }
-        guard url.range(of: "^turns?:[^/\\s]+$", options: .regularExpression) != nil,
-              !username.isEmpty, !password.isEmpty else {
-            throw NSError(domain: "Interlude.Room", code: 1, userInfo: [NSLocalizedDescriptionKey: "Enter a TURN URL, username and password."])
-        }
-        return base + [RTCIceServer(urlStrings: [url], username: username, credential: password)]
-    }
-}
 
 @MainActor
 @Observable
@@ -44,21 +24,10 @@ final class WatchRoom: NSObject {
     }
 
     enum State: Equatable {
-        case idle, gathering, invite, reply, connecting, waiting, connected, disconnected
-
-        var label: String {
-            switch self {
-            case .idle: return "Create an invite or join with a friend’s code."
-            case .gathering: return "Finding connection routes…"
-            case .invite: return "Share the invite privately, then paste your friend’s reply."
-            case .reply: return "Share this reply with the host."
-            case .connecting: return "Connecting to your friend…"
-            case .waiting: return "Share the invite privately. Your friend joins in one step."
-            case .connected: return "Connected privately"
-            case .disconnected: return "The connection dropped. Create a new invite if it does not reconnect."
-            }
-        }
+        case idle, connecting, waiting, connected, disconnected
     }
+
+    private(set) var roomNotice = ""
 
     struct ReactionBurst: Identifiable, Equatable {
         let id = UUID()
@@ -205,16 +174,6 @@ final class WatchRoom: NSObject {
     var onDisconnect: (() -> Void)?
     var onBuffer: ((String, Bool) -> Void)?
 
-    private static let factory: RTCPeerConnectionFactory = {
-        RTCInitializeSSL()
-        return RTCPeerConnectionFactory(encoderFactory: RTCDefaultVideoEncoderFactory(), decoderFactory: RTCDefaultVideoDecoderFactory())
-    }()
-    private let constraints = RTCMediaConstraints(mandatoryConstraints: nil, optionalConstraints: nil)
-    private var peer: RTCPeerConnection?
-    private var data: RTCDataChannel?
-    private var voice: RTCDataChannel?
-    private var routes: [RoomInvite.Route] = []
-    private var identity: (room: String, expires: Int64)?
     private var lastPing: Int64 = 0
     private var bestRoundTrip: Int64 = .max
     private var clockOffset: Int64 = 0
@@ -223,10 +182,6 @@ final class WatchRoom: NSObject {
     private var relaySocket: URLSessionWebSocketTask?
     private var relayReader: Task<Void, Never>?
     private var relayPing: Task<Void, Never>?
-    private var relayReconnect: Task<Void, Never>?
-    private var relayTarget: RoomRelay?
-    private var relayReconnectAttempt = 0
-    private static let relayBackoffMs: [UInt64] = [1_500, 3_000, 5_000, 8_000]
     private var hostedVoiceKey: String?
     private var hostedVoiceAttempt = 0
     private var voiceRequest: String?
@@ -238,110 +193,31 @@ final class WatchRoom: NSObject {
     init(audio: RoomAudio) {
         self.audio = audio
         super.init()
-        audio.send = { [weak self] packet in self?.sendVoice(packet) }
     }
 
     var connected: Bool { state == .connected }
 
-    func begin(network: RoomNetwork, invitation: String? = nil, relayEndpoint: String = "", voiceHostingKey: String = "") async throws {
-        if invitation == nil, !network.lan, relayEndpoint.isEmpty, let secret = TorBox.key(account: "Private sync") {
-            startRelay(try RoomRelay(endpoint: "192.0.2.1", incoming: nil, hostingKey: secret), host: true)
-            return
-        }
-        if invitation.map(RoomRelay.isInvite) == true ||
-            (invitation == nil && !relayEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
-            startRelay(try RoomRelay(endpoint: relayEndpoint, incoming: invitation, hostingKey: voiceHostingKey), host: invitation == nil)
-            return
-        }
-        let incoming = try invitation.map { try RoomInvite.decode($0) }
-        if let incoming, incoming.role != "offer" { throw RoomFailure.invalid }
-        let servers = try network.servers()
+    func begin(invitation: String? = nil) {
+        let value = invitation.map(RoomRelay.normalize)
+        if let value, !RoomRelay.valid(value) { return }
         close()
-        hosts = incoming == nil
-        state = .gathering
-        let session = (room: incoming?.room ?? UUID().uuidString.lowercased(),
-                       expires: incoming?.expires ?? RoomInvite.wallClock() + RoomInvite.lifetime)
-        identity = session
-        let config = RTCConfiguration()
-        config.sdpSemantics = .unifiedPlan
-        config.iceServers = servers
-        guard let connection = Self.factory.peerConnection(with: config, constraints: constraints, delegate: self) else {
-            close()
-            throw RoomFailure.noRoute
-        }
-        peer = connection
-        do {
-            if let incoming {
-                try await setRemote(incoming, on: connection)
-            } else {
-                let voiceOptions = RTCDataChannelConfiguration()
-                voiceOptions.isOrdered = false
-                voiceOptions.maxRetransmits = 0
-                guard let reliable = connection.dataChannel(forLabel: "interlude", configuration: RTCDataChannelConfiguration()),
-                      let pcm = connection.dataChannel(forLabel: "interlude-voice", configuration: voiceOptions) else { throw RoomFailure.noRoute }
-                bind(reliable)
-                bind(pcm)
-            }
-            let description = try await localDescription(on: connection, offer: incoming == nil)
-            try await setDescription(description, on: connection, remote: false)
-            for _ in 0..<60 {
-                if connection.iceGatheringState == .complete && (!routes.isEmpty || connection.localDescription?.sdp.contains("a=candidate:") == true) { break }
-                try await Task.sleep(for: .milliseconds(200))
-                guard peer === connection else { return }
-            }
-            guard peer === connection else { return }
-            guard let sdp = connection.localDescription?.sdp, !routes.isEmpty || sdp.contains("a=candidate:") else { throw RoomFailure.noRoute }
-            code = try RoomInvite(room: session.room, role: incoming == nil ? "offer" : "answer", expires: session.expires,
-                                  sdp: sdp, ice: routes.filter { !sdp.contains("a=" + $0.sdp) }).encode()
-            if !connected { state = incoming == nil ? .invite : .reply }
-        } catch {
-            if peer === connection { close() }
-            throw error
-        }
-    }
-
-    func accept(_ value: String) async throws {
-        let reply = try RoomInvite.decode(value)
-        guard let peer, let identity, hosts, state == .invite,
-              reply.role == "answer", reply.room == identity.room, reply.expires == identity.expires else { throw RoomFailure.state }
-        state = .connecting
-        do { try await setRemote(reply, on: peer) }
-        catch {
-            if self.peer === peer { state = .disconnected }
-            throw error
-        }
-        connectionTimer?.cancel()
-        connectionTimer = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(22))
-            guard !Task.isCancelled, let self, self.peer === peer, !self.connected else { return }
-            self.state = .disconnected
-        }
+        roomNotice = ""
+        hosts = value == nil
+        let path = value.map { "join/" + $0 } ?? "create"
+        openRoom(URL(string: "wss://192.0.2.1/" + path)!)
     }
 
     func close() {
         leaveHostedVoice()
         hostedVoiceKey = nil
         connectionTimer?.cancel()
-        relayReconnect?.cancel()
-        relayReconnect = nil
-        relayTarget = nil
-        relayReconnectAttempt = 0
         relayPing?.cancel()
         relayPing = nil
         relayReader?.cancel()
         relayReader = nil
         relaySocket?.cancel(with: .normalClosure, reason: nil)
         relaySocket = nil
-        peer?.delegate = nil
-        data?.delegate = nil
-        voice?.delegate = nil
-        peer?.close()
-        peer = nil
-        data = nil
-        voice = nil
         voiceReady = false
-        identity = nil
-        routes = []
         code = ""
         snapshot = nil
         friend = ""
@@ -428,28 +304,10 @@ final class WatchRoom: NSObject {
         send(["kind": "subtitles", "lang": value])
     }
 
-    private func bind(_ channel: RTCDataChannel) {
-        if channel.label == "interlude", data == nil { data = channel }
-        else if channel.label == "interlude-voice", voice == nil { voice = channel }
-        else { channel.close(); return }
-        channel.delegate = self
-        channelState(channel)
-    }
-
-    private func channelState(_ channel: RTCDataChannel) {
-        if channel === voice { voiceReady = channel.readyState == .open }
-        if channel === data {
-            if channel.readyState == .open && state != .connected {
-                didConnect()
-            } else if channel.readyState == .closed {
-                disconnect()
-            }
-        }
-    }
-
     private func didConnect() {
         guard !connected else { return }
         connectionTimer?.cancel()
+        code = ""
         state = .connected
         send(["kind": "subtitles", "lang": lastCaption])
         let name = Self.clean(displayName, limit: 32)
@@ -459,16 +317,7 @@ final class WatchRoom: NSObject {
         onConnect?()
     }
 
-    private func startRelay(_ relay: RoomRelay, host: Bool) {
-        close()
-        hostedVoiceKey = relay.voiceKey
-        hosts = host
-        relayTarget = host ? nil : relay
-        relayReconnectAttempt = 0
-        openRelay(relay, host: host)
-    }
-
-    private func openRelay(_ relay: RoomRelay, host: Bool) {
+    private func openRoom(_ url: URL) {
         connectionTimer?.cancel()
         relayPing?.cancel()
         relayPing = nil
@@ -477,7 +326,7 @@ final class WatchRoom: NSObject {
         relaySocket?.cancel(with: .normalClosure, reason: nil)
         lastPing = 0
         state = .connecting
-        let socket = Self.relaySession.webSocketTask(with: relay.url)
+        let socket = Self.relaySession.webSocketTask(with: url)
         socket.maximumMessageSize = 4096
         relaySocket = socket
         socket.resume()
@@ -505,20 +354,10 @@ final class WatchRoom: NSObject {
                     guard let self, relaySocket === socket else { return }
                     guard case .string(let text) = message else { continue }
                     switch text {
-                    case "{\"kind\":\"relay-waiting\"}":
-                        leaveHostedVoice()
-                        voiceReady = false
-                        connectionTimer?.cancel()
-                        if connected { disconnect() }
-                        state = .waiting
-                        code = relay.code
                     case "{\"kind\":\"relay-ready\"}":
-                        relayReconnectAttempt = 0
-                        relayReconnect?.cancel()
-                        relayReconnect = nil
                         didConnect()
                     case "{\"kind\":\"relay-ended\"}":
-                        relayTarget = nil
+                        roomNotice = "Your friend left the room."
                         relayPing?.cancel()
                         relayPing = nil
                         socket.cancel(with: .normalClosure, reason: nil)
@@ -526,8 +365,14 @@ final class WatchRoom: NSObject {
                         disconnect()
                         return
                     default:
-                        if connected {
-                            let data = Data(text.utf8)
+                        let data = Data(text.utf8)
+                        if hosts && state == .connecting,
+                           let packet = try? JSONSerialization.jsonObject(with: data) as? [String: String],
+                           packet["kind"] == "room-code", let value = packet["code"], RoomRelay.valid(value) {
+                            connectionTimer?.cancel()
+                            code = value
+                            state = .waiting
+                        } else if connected {
                             if !receiveVoice(data) { receive(data) }
                         }
                     }
@@ -538,24 +383,9 @@ final class WatchRoom: NSObject {
                 relayPing = nil
                 connectionTimer?.cancel()
                 relaySocket = nil
-                if !host, let target = relayTarget, relayReconnectAttempt < Self.relayBackoffMs.count {
-                    let delayMs = Self.relayBackoffMs[relayReconnectAttempt]
-                    relayReconnectAttempt += 1
-                    let wasConnected = connected
-                    leaveHostedVoice()
-                    voiceReady = false
-                    waitingMedia = nil
-                    resetRemoteSources()
-                    state = .connecting
-                    if wasConnected { onDisconnect?() }
-                    relayReconnect?.cancel()
-                    relayReconnect = Task { [weak self] in
-                        try? await Task.sleep(for: .milliseconds(delayMs))
-                        guard !Task.isCancelled, let self, self.relayTarget?.url == target.url else { return }
-                        self.openRelay(target, host: false)
-                    }
-                    return
-                }
+                if state == .waiting { roomNotice = "This code is no longer active. Create a new room." }
+                else if state == .connecting && !hosts { roomNotice = "Couldn’t join. Check the code or ask for a new one." }
+                else { roomNotice = "Connection lost. Please try again." }
                 code = ""
                 disconnect()
             }
@@ -649,18 +479,6 @@ final class WatchRoom: NSObject {
             relaySocket.send(.string(String(decoding: payload, as: UTF8.self))) { _ in }
             return
         }
-        guard let data, data.readyState == .open, data.bufferedAmount < 16_384 else { return }
-        _ = data.sendData(RTCDataBuffer(data: payload, isBinary: false))
-    }
-
-    private func sendVoice(_ packet: Data) {
-        guard let voice, voice.readyState == .open, connected, voice.bufferedAmount < 2_560 else { return }
-        _ = voice.sendData(RTCDataBuffer(data: packet, isBinary: true))
-    }
-
-    private func receive(_ buffer: RTCDataBuffer, channel: RTCDataChannel) {
-        if channel === voice, buffer.isBinary { audio.receive(buffer.data); return }
-        if channel === data, !buffer.isBinary { receive(buffer.data) }
     }
 
     private func receive(_ payload: Data) {
@@ -762,70 +580,4 @@ final class WatchRoom: NSObject {
         }
     }
 
-    private func localDescription(on connection: RTCPeerConnection, offer: Bool) async throws -> RTCSessionDescription {
-        try await withCheckedThrowingContinuation { continuation in
-            let done: (RTCSessionDescription?, Error?) -> Void = { description, error in
-                if let description { continuation.resume(returning: description) }
-                else { continuation.resume(throwing: error ?? RoomFailure.noRoute) }
-            }
-            if offer { connection.offer(for: constraints, completionHandler: done) }
-            else { connection.answer(for: constraints, completionHandler: done) }
-        }
-    }
-
-    private func setDescription(_ description: RTCSessionDescription, on connection: RTCPeerConnection, remote: Bool) async throws {
-        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            let done: (Error?) -> Void = { error in
-                if let error { continuation.resume(throwing: error) } else { continuation.resume() }
-            }
-            if remote { connection.setRemoteDescription(description, completionHandler: done) }
-            else { connection.setLocalDescription(description, completionHandler: done) }
-        }
-    }
-
-    private func setRemote(_ invite: RoomInvite, on connection: RTCPeerConnection) async throws {
-        try await setDescription(RTCSessionDescription(type: invite.role == "offer" ? .offer : .answer, sdp: invite.sdp),
-                                 on: connection, remote: true)
-        for route in invite.ice where !invite.sdp.contains("a=" + route.sdp) {
-            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-                connection.add(RTCIceCandidate(sdp: route.sdp, sdpMLineIndex: route.index, sdpMid: route.mid)) { error in
-                    if let error { continuation.resume(throwing: error) } else { continuation.resume() }
-                }
-            }
-        }
-    }
-}
-
-extension WatchRoom: RTCPeerConnectionDelegate, RTCDataChannelDelegate {
-    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didGenerate candidate: RTCIceCandidate) {
-        guard let mid = candidate.sdpMid else { return }
-        let value = RoomInvite.Route(mid: mid, index: candidate.sdpMLineIndex, sdp: candidate.sdp)
-        Task { @MainActor in
-            guard peer === peerConnection, routes.count < 64, !routes.contains(value) else { return }
-            routes.append(value)
-        }
-    }
-    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didOpen dataChannel: RTCDataChannel) {
-        Task { @MainActor in if peer === peerConnection { bind(dataChannel) } }
-    }
-    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceConnectionState) {
-        Task { @MainActor in
-            guard peer === peerConnection else { return }
-            if newState == .failed || newState == .disconnected || newState == .closed {
-                disconnect()
-            } else if newState == .connected || newState == .completed, let data { channelState(data) }
-        }
-    }
-    nonisolated func dataChannelDidChangeState(_ dataChannel: RTCDataChannel) {
-        Task { @MainActor in channelState(dataChannel) }
-    }
-    nonisolated func dataChannel(_ dataChannel: RTCDataChannel, didReceiveMessageWith buffer: RTCDataBuffer) {
-        Task { @MainActor in receive(buffer, channel: dataChannel) }
-    }
-    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange stateChanged: RTCSignalingState) {}
-    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didAdd stream: RTCMediaStream) {}
-    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didRemove stream: RTCMediaStream) {}
-    nonisolated func peerConnectionShouldNegotiate(_ peerConnection: RTCPeerConnection) {}
-    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didChange newState: RTCIceGatheringState) {}
-    nonisolated func peerConnection(_ peerConnection: RTCPeerConnection, didRemove candidates: [RTCIceCandidate]) {}
 }

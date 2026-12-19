@@ -254,17 +254,11 @@ enum ProtocolTests {
     }
 
     private static func compactInviteChecks() throws {
-        for hostingKey in ["", String(repeating: "a", count: 64)] {
-            let host = try RoomRelay(endpoint: "room.account.workers.dev", incoming: nil, hostingKey: hostingKey)
-            precondition(host.code.hasPrefix("INTERLUDE-R3:room.account:"))
-            let legacy = try RoomRelay.compatibleInvite(host.code)
-            let compact = try RoomRelay(endpoint: "", incoming: host.code)
-            let compatible = try RoomRelay(endpoint: "", incoming: legacy)
-            precondition(compact.url == compatible.url && compact.voiceKey == host.voiceKey && compact.voiceKey == compatible.voiceKey)
-            precondition(compact.code.isEmpty && host.code.count + 30 < legacy.count)
-            precondition((try? RoomRelay(endpoint: "", incoming: host.code + "=")) == nil)
+        precondition(RoomRelay.normalize(" aB-7m ") == "AB7M")
+        precondition(RoomRelay.valid("AB7M"))
+        for invalid in ["", "A", "A1B2", "0IO2", "ABCDE", "////"] {
+            precondition(!RoomRelay.valid(invalid))
         }
-        print("Compact and compatible relay invites matched for both voice modes.")
     }
 
     private static func recommendationChecks() {

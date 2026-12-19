@@ -864,7 +864,7 @@ private struct PlayerRoomControls: View {
             }
         }
         if room.state == .disconnected {
-            Text("Room connection lost. Playback paused.").foregroundStyle(.secondary).font(.callout)
+            Text(room.roomNotice).foregroundStyle(.secondary).font(.callout)
         } else if room.connected, room.waitingMedia != nil || (!room.linked.isEmpty && room.snapshot?.hold != nil) {
             Text("Waiting for playback to buffer…").foregroundStyle(.secondary).font(.callout)
         }

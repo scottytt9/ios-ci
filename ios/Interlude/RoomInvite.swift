@@ -8,7 +8,7 @@ enum RoomFailure: LocalizedError {
         switch self {
         case .invalid: return "Paste the full Interlude room code."
         case .expired: return "This code expired. Create a new invite."
-        case .noRoute: return "No connection route was found. Check Wi-Fi or your TURN settings."
+        case .noRoute: return "Audio is unavailable. Check your audio output."
         case .state: return "This reply does not match your active invite."
         }
     }
