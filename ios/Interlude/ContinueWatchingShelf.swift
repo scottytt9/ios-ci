@@ -5,36 +5,98 @@ struct ContinueWatchingShelf: View {
     let history: HistoryStore
     let play: (HistoryEntry.Playback) -> Void
     @ScaledMetric(relativeTo: .body) private var cardWidth = 232.0
+    @State private var removed: HistoryEntry?
+    /// Finished episode id to the episode after it, looked up from the catalogue.
+    @State private var upNext: [String: HistoryEntry.Playback] = [:]
+    @State private var hidden = Set(UserDefaults.standard.stringArray(forKey: "up-next-hidden-v1") ?? [])
+
+    /// Up next: the episode after the last one finished, unless that show already has something to resume.
+    private var nextEpisodes: [HistoryEntry.Playback] {
+        let resuming = Set(history.unfinished.map(\.playback.media.key))
+        return history.finishedEpisodes().compactMap { upNext[$0.id] }.filter { next in
+            !resuming.contains(next.media.key) && !hidden.contains(next.id) && !history.isWatched(next)
+                && !history.entries.contains { entry in entry.id == next.id && entry.time > 0 }
+        }
+    }
 
     var body: some View {
-        let entries = history.entries.filter { !$0.complete && $0.time > 0 && $0.duration > $0.time }
-        if !entries.isEmpty {
+        let entries = history.unfinished
+        let next = nextEpisodes
+        // A stack that always exists, so the lookup runs even before anything is shown.
+        VStack(spacing: 0) { content(entries: entries, next: next) }
+            .task(id: history.finishedEpisodes().map(\.id)) {
+                for finished in history.finishedEpisodes() where upNext[finished.id] == nil {
+                    guard let following = try? await Catalogue.nextEpisode(after: finished) else { continue }
+                    upNext[finished.id] = following
+                }
+            }
+    }
+
+    @ViewBuilder
+    private func content(entries: [HistoryEntry], next: [HistoryEntry.Playback]) -> some View {
+        if !entries.isEmpty || !next.isEmpty || removed != nil {
             VStack(alignment: .leading, spacing: 10) {
                 Text("Continue Watching").font(.title2.bold())
                     .accessibilityAddTraits(.isHeader)
                     .padding(.horizontal)
-                ScrollView(.horizontal) {
-                    LazyHStack(alignment: .top, spacing: 12) {
-                        ForEach(entries) { entry in
-                            Button { play(entry.playback) } label: { card(entry) }
-                                .buttonStyle(.plain)
-                                .contextMenu {
-                                    Button("Resume", systemImage: "play.fill") { play(entry.playback) }
-                                    Button("Mark watched", systemImage: "checkmark.circle") {
-                                        history.setWatched(entry.playback, complete: true)
-                                    }
-                                    Button("Remove", systemImage: "trash", role: .destructive) {
-                                        history.remove(entry)
-                                    }
-                                }
-                                .accessibilityLabel("Resume \(entry.playback.media.title)")
-                                .accessibilityValue([entry.playback.label, remaining(entry)].compactMap { $0 }.joined(separator: ", "))
-                        }
-                    }.scrollTargetLayout()
+                if let removed {
+                    HStack {
+                        Text("Removed from Continue Watching").font(.subheadline)
+                        Spacer()
+                        Button("Undo") {
+                            history.restore(removed)
+                            self.removed = nil
+                        }.font(.subheadline.weight(.semibold))
+                        Button("Dismiss", systemImage: "xmark") { self.removed = nil }
+                            .labelStyle(.iconOnly)
+                    }
+                    .padding(.horizontal)
                 }
-                .contentMargins(.horizontal, 16, for: .scrollContent)
-                .scrollTargetBehavior(.viewAligned)
-                .scrollIndicators(.hidden)
+                if !entries.isEmpty || !next.isEmpty {
+                    ScrollView(.horizontal) {
+                        LazyHStack(alignment: .top, spacing: 12) {
+                            ForEach(entries) { entry in
+                                Button { play(entry.playback) } label: { card(entry) }
+                                    .buttonStyle(.plain)
+                                    .contextMenu {
+                                        Button("Resume", systemImage: "play.fill") { play(entry.playback) }
+                                        Button("Mark watched", systemImage: "checkmark.circle") {
+                                            history.setWatched(entry.playback, complete: true)
+                                        }
+                                        let media = entry.playback.media
+                                        let saved = history.list.contains { $0.key == media.key }
+                                        Button(saved ? "Remove from My List" : "Add to My List",
+                                               systemImage: saved ? "bookmark.slash" : "bookmark") {
+                                            history.toggleSaved(media)
+                                        }
+                                        Button("Remove from history", systemImage: "trash", role: .destructive) {
+                                            history.remove(entry)
+                                            removed = entry
+                                        }
+                                    }
+                                    .accessibilityLabel("Resume \(entry.playback.media.title)")
+                                    .accessibilityValue([entry.playback.label, remaining(entry)].compactMap { $0 }.joined(separator: ", "))
+                            }
+                            ForEach(next, id: \.id) { playback in
+                                Button { play(playback) } label: { nextCard(playback) }
+                                    .buttonStyle(.plain)
+                                    .contextMenu {
+                                        Button("Play", systemImage: "play.fill") { play(playback) }
+                                        Button("Remove from Continue Watching", systemImage: "xmark", role: .destructive) {
+                                            hidden.insert(playback.id)
+                                            UserDefaults.standard.set(hidden.sorted(), forKey: "up-next-hidden-v1")
+                                        }
+                                    }
+                                    .accessibilityLabel("Play \(playback.media.title)")
+                                    .accessibilityValue(["Up next", playback.label].compactMap { $0 }.joined(separator: ", "))
+                            }
+                        }
+                        .scrollTargetLayout()
+                    }
+                    .contentMargins(.horizontal, 16, for: .scrollContent)
+                    .scrollTargetBehavior(.viewAligned)
+                    .scrollIndicators(.hidden)
+                }
             }
         }
     }
@@ -63,6 +125,27 @@ struct ContinueWatchingShelf: View {
             .clipShape(.rect(cornerRadius: 10))
             Text(media.title).font(.headline).lineLimit(1)
             Text([entry.playback.label, remaining(entry)].compactMap { $0 }.joined(separator: " · "))
+                .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+        }.frame(width: min(cardWidth, 300), alignment: .leading)
+    }
+
+    private func nextCard(_ playback: HistoryEntry.Playback) -> some View {
+        let media = playback.media
+        return VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .bottom) {
+                CatalogueImage(media.backdrop ?? media.poster)
+                LinearGradient(colors: [.clear, .black.opacity(0.78)], startPoint: .center, endPoint: .bottom)
+                Image(systemName: "play.fill").font(.body.weight(.semibold))
+                    .foregroundStyle(.white)
+                    .frame(width: 40, height: 40)
+                    .background(.black.opacity(0.72), in: .circle)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                    .padding(12)
+            }
+            .aspectRatio(16.0 / 9, contentMode: .fit)
+            .clipShape(.rect(cornerRadius: 10))
+            Text(media.title).font(.headline).lineLimit(1)
+            Text(["Up next", playback.label].compactMap { $0 }.joined(separator: " · "))
                 .font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
         }.frame(width: min(cardWidth, 300), alignment: .leading)
     }

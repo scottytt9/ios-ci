@@ -32,9 +32,13 @@ struct ProfileTheme: Codable, Identifiable {
         return Color(red: rgb[0], green: rgb[1], blue: rgb[2])
     }
 
+    static func luminance(_ hex: String) -> Double {
+        let rgb = channels(hex).map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
+        return rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722
+    }
+
     var scheme: ColorScheme {
-        let rgb = Self.channels(background).map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
-        return rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722 < 0.179 ? .dark : .light
+        Self.luminance(background) < 0.179 ? .dark : .light
     }
 
     var icon: String? {
@@ -79,6 +83,13 @@ struct ProfileFile: Codable {
     let history: HistoryFile
     let list: [HistoryEntry.Playback.Media]
     let themes: ProfileThemes
+    /// Tier-list ratings shared with Windows and Android. Nil when a code has none, so this phone's ratings stay.
+    var ratings: [RatedTitle]? = nil
+
+    struct RatedTitle: Codable {
+        let media: HistoryEntry.Playback.Media
+        let tier: String
+    }
 
     func encode() throws -> String {
         let json = try JSONEncoder().encode(self)
@@ -105,6 +116,20 @@ struct ProfileFile: Codable {
               profile.themes.custom.allSatisfy({ $0.id.hasPrefix("custom-") && !$0.name.isEmpty && $0.name.utf16.count <= 48 &&
                   ProfileThemes.isColor($0.background) && ProfileThemes.isColor($0.accent) }) else { throw ProfileError.invalid }
         return profile
+    }
+
+    static func read(from url: URL) throws -> Self {
+        let scoped = url.startAccessingSecurityScopedResource()
+        defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var bytes = Data()
+        while let chunk = try file.read(upToCount: 8_192), !chunk.isEmpty {
+            guard bytes.count + chunk.count <= codeLimit + 4096 else { throw ProfileError.size }
+            bytes.append(chunk)
+        }
+        guard let code = String(data: bytes, encoding: .utf8) else { throw ProfileError.invalid }
+        return try decode(code)
     }
 
     static func validID(_ value: String) -> Bool {

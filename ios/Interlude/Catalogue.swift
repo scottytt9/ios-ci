@@ -2,6 +2,7 @@ import Foundation
 
 struct CatalogueTitle: Identifiable {
     let media: HistoryEntry.Playback.Media
+    let voteCount: Int
     var id: String { media.key }
     let seasons: [Int]
     let cast: [CatalogueActor]
@@ -17,6 +18,7 @@ struct CatalogueTitle: Identifiable {
 
     init(snapshot: HistoryEntry.Playback.Media) {
         media = snapshot
+        voteCount = 0
         seasons = []
         cast = []
         related = []
@@ -33,15 +35,20 @@ struct CatalogueTitle: Identifiable {
     init?(_ row: [String: Any], kind forced: String? = nil) {
         let kind = forced ?? row["media_type"] as? String ?? ""
         guard (kind == "movie" || kind == "tv"), let id = row["id"] as? Int, id > 0,
-              row["adult"] as? Bool != true, let name = row[kind == "movie" ? "title" : "name"] as? String, !name.isEmpty else { return nil }
+              row["adult"] as? Bool != true, (row["media_type"] as? String).map({ $0 == kind }) != false,
+              let rawName = row[kind == "movie" ? "title" : "name"] as? String else { return nil }
+        let name = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else { return nil }
         let date = row[kind == "movie" ? "release_date" : "first_air_date"] as? String ?? ""
         let genres = (row["genres"] as? [[String: Any]])?.compactMap { $0["name"] as? String }
+            ?? RecommendationProfile.genreNames(for: row["genre_ids"] as? [Int] ?? [])
         let external = row["external_ids"] as? [String: Any]
         let runtime = (row["runtime"] as? Double) ?? (row["episode_run_time"] as? [Double])?.first
         media = .init(key: "\(kind):\(id)", kind: kind, title: name, year: String(date.prefix(4)), id: id,
             description: row["overview"] as? String, genres: genres, poster: Self.image(row["poster_path"], size: "w500"),
             backdrop: Self.image(row["backdrop_path"], size: "w1280"), imdbId: external?["imdb_id"] as? String ?? row["imdb_id"] as? String,
             runtime: runtime, rating: row["vote_average"] as? Double, releaseDate: date)
+        voteCount = max(0, row["vote_count"] as? Int ?? 0)
         seasons = (row["seasons"] as? [[String: Any]] ?? []).compactMap { $0["season_number"] as? Int }.sorted()
         let credits = row["credits"] as? [String: Any]
         var seen = Set<Int>()
@@ -50,7 +57,9 @@ struct CatalogueTitle: Identifiable {
             return CatalogueActor(id: id, name: name, role: $0["character"] as? String, photo: Self.image($0["profile_path"], size: "w185"))
         }
         let recommendations = row["recommendations"] as? [String: Any]
-        related = Array((recommendations?["results"] as? [[String: Any]] ?? []).prefix(16)).compactMap { Self($0, kind: kind) }
+        var recommended = Set(["\(kind):\(id)"])
+        related = (recommendations?["results"] as? [[String: Any]] ?? []).prefix(16)
+            .compactMap { Self($0, kind: kind) }.filter { recommended.insert($0.id).inserted }
         let reviewRows = row["reviews"] as? [String: Any]
         reviews = (reviewRows?["results"] as? [[String: Any]] ?? []).prefix(8).compactMap {
             guard let id = $0["id"] as? String, let author = $0["author"] as? String, let content = $0["content"] as? String else { return nil }
@@ -153,9 +162,20 @@ enum Catalogue {
 
     struct Page { let titles: [CatalogueTitle]; let people: [CatalogueActor]; let more: Bool }
     static let account = "TMDB"
-    private static let http = URLSession(configuration: .ephemeral)
+    private static let http: CatalogueTransfer = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.httpShouldSetCookies = false
+        configuration.httpCookieStorage = nil
+        configuration.httpMaximumConnectionsPerHost = 5
+        configuration.timeoutIntervalForRequest = 10
+        configuration.timeoutIntervalForResource = 15
+        return CatalogueTransfer(configuration: configuration) {
+            $0.scheme == "https" && $0.host == "api.themoviedb.org" &&
+                $0.user == nil && $0.password == nil && ($0.port == nil || $0.port == 443)
+        }
+    }()
 
-    static func feed(shelf: Shelf, query: String, genre: Int?, page: Int, seed: HistoryEntry.Playback.Media?) async throws -> Page {
+    static func feed(shelf: Shelf, query: String, genre: Int?, page: Int) async throws -> Page {
         var parameters = [URLQueryItem(name: "page", value: String(page)), .init(name: "include_adult", value: "false")]
         let route: String
         let kind: String?
@@ -175,23 +195,57 @@ enum Catalogue {
             kind = kindValue
             route = genre == nil ? "\(kindValue)/popular" : "discover/\(kindValue)"
             if let genre { parameters.append(.init(name: "with_genres", value: String(genre))) }
-        } else if shelf == .recommended, let seed, let id = seed.id {
-            kind = seed.kind
-            route = "\(seed.kind)/\(id)/recommendations"
         } else {
             kind = nil
             route = "trending/all/week"
         }
         let response = try await request(route, parameters: parameters)
         let rawRows = response["results"] as? [[String: Any]] ?? []
-        let titles = rawRows.compactMap { CatalogueTitle($0, kind: kind) }
+        var titleIDs: Set<String> = []
+        let titles = rawRows.compactMap { CatalogueTitle($0, kind: kind) }.filter { titleIDs.insert($0.id).inserted }
+        var peopleIDs: Set<Int> = []
         let people: [CatalogueActor] = (!query.isEmpty && kind == nil) ? Array(rawRows.compactMap { row -> CatalogueActor? in
             guard (row["media_type"] as? String) == "person", let id = row["id"] as? Int, id > 0,
-                  let name = row["name"] as? String, !name.isEmpty else { return nil }
+                  let name = row["name"] as? String, !name.isEmpty, peopleIDs.insert(id).inserted else { return nil }
             return CatalogueActor(id: id, name: name, role: row["known_for_department"] as? String,
                                   photo: CatalogueTitle.image(row["profile_path"], size: "w185"))
         }.prefix(12)) : []
         return .init(titles: titles, people: people, more: page < min(response["total_pages"] as? Int ?? 1, 500))
+    }
+
+    static func recommendationCandidates(for plan: RecommendationProfile.Plan) async -> [RecommendationProfile.Candidate] {
+        typealias Candidate = RecommendationProfile.Candidate
+        let kind = plan.kind.rawValue
+        let today = Date().formatted(.iso8601.year().month().day().dateSeparator(.dash))
+
+        @Sendable func load(_ route: String, parameters: [URLQueryItem], seed: String? = nil) async -> [Candidate] {
+            guard let response = try? await request(route, parameters: parameters), !Task.isCancelled else { return [] }
+            let rows = response["results"] as? [[String: Any]] ?? []
+            return rows.prefix(20).enumerated().compactMap { position, row in
+                guard let title = CatalogueTitle(row, kind: kind), title.id != seed else { return nil }
+                return .init(media: title.media, votes: title.voteCount, seed: seed, position: position)
+            }
+        }
+
+        return await withTaskGroup(of: [Candidate].self) { group in
+            group.addTask { await load("\(kind)/popular", parameters: [.init(name: "include_adult", value: "false")]) }
+            for genre in plan.genreQueries {
+                group.addTask {
+                    await load("discover/\(kind)", parameters: [
+                        .init(name: "include_adult", value: "false"),
+                        .init(name: "with_genres", value: genre),
+                        .init(name: kind == "movie" ? "primary_release_date.lte" : "first_air_date.lte", value: today),
+                    ])
+                }
+            }
+            for seed in plan.seeds {
+                guard let id = seed.id, id > 0 else { continue }
+                group.addTask { await load("\(kind)/\(id)/recommendations", parameters: [], seed: seed.key) }
+            }
+            var candidates: [Candidate] = []
+            for await items in group { candidates.append(contentsOf: items) }
+            return candidates
+        }
     }
 
     static func genres(kind: String) async throws -> [CatalogueGenre] {
@@ -203,7 +257,7 @@ enum Catalogue {
     }
 
     static func details(_ title: CatalogueTitle) async throws -> CatalogueTitle {
-        guard let id = title.media.id else { return title }
+        guard title.media.provider != "tvmaze", let id = title.media.id else { return title }
         let row = try await request("\(title.media.kind)/\(id)", parameters: [
             .init(name: "append_to_response", value: "credits,recommendations,external_ids,videos,images"),
             .init(name: "include_image_language", value: "en,null"),
@@ -241,12 +295,6 @@ enum Catalogue {
         )
     }
 
-    static func logoURL(kind: String, id: Int) async throws -> String? {
-        guard (kind == "movie" || kind == "tv"), id > 0 else { return nil }
-        let row = try await request("\(kind)/\(id)/images", parameters: [.init(name: "include_image_language", value: "en,null")])
-        return CatalogueTitle.bestLogo(in: row["logos"] as? [[String: Any]])
-    }
-
     static func person(_ actor: CatalogueActor) async throws -> CataloguePerson {
         let row = try await request("person/\(actor.id)", parameters: [.init(name: "append_to_response", value: "combined_credits")])
         let credits = (row["combined_credits"] as? [String: Any])?["cast"] as? [[String: Any]] ?? []
@@ -257,7 +305,7 @@ enum Catalogue {
     }
 
     static func episodes(_ title: CatalogueTitle, season: Int) async throws -> [CatalogueEpisode] {
-        guard let id = title.media.id else { return [] }
+        guard title.media.provider != "tvmaze", let id = title.media.id else { return [] }
         let row = try await request("tv/\(id)/season/\(season)")
         return (row["episodes"] as? [[String: Any]] ?? []).compactMap {
             guard let number = $0["episode_number"] as? Int, let name = $0["name"] as? String, number > 0 else { return nil }
@@ -275,12 +323,12 @@ enum Catalogue {
 
     static func imdb(_ item: HistoryEntry.Playback.Media) async throws -> String? {
         if let existing = item.imdbId, !existing.isEmpty { return existing }
-        guard let id = item.id, item.kind == "movie" || item.kind == "tv" else { return nil }
+        guard item.provider != "tvmaze", let id = item.id, item.kind == "movie" || item.kind == "tv" else { return nil }
         return try await request("\(item.kind)/\(id)/external_ids")["imdb_id"] as? String
     }
 
     static func nextEpisode(after playback: HistoryEntry.Playback) async throws -> HistoryEntry.Playback? {
-        guard let id = playback.media.id, let current = playback.episode, playback.media.kind == "tv", current.season > 0 else { return nil }
+        guard playback.media.provider != "tvmaze", let id = playback.media.id, let current = playback.episode, playback.media.kind == "tv", current.season > 0 else { return nil }
         let season = try await request("tv/\(id)/season/\(current.season)")
         if let choice = nextRow(season, after: current.number) { return episode(playback.media, number: current.season, row: choice) }
         let series = try await request("tv/\(id)")
@@ -288,6 +336,12 @@ enum Catalogue {
         guard let number = all.first(where: { $0 > current.season }) else { return nil }
         let next = try await request("tv/\(id)/season/\(number)")
         return nextRow(next, after: 0).map { episode(playback.media, number: number, row: $0) }
+    }
+
+    /// TMDB's own id for an episode, which Trakt needs to scrobble it.
+    static func episodeID(show: Int, season: Int, number: Int) async throws -> Int? {
+        let response = try await request("tv/\(show)/season/\(season)")
+        return (response["episodes"] as? [[String: Any]] ?? []).first { ($0["episode_number"] as? Int) == number }?["id"] as? Int
     }
 
     private static func nextRow(_ response: [String: Any], after: Int) -> [String: Any]? {
@@ -315,10 +369,9 @@ enum Catalogue {
         guard let address = url.url else { throw Failure.response }
         var request = URLRequest(url: address, timeoutInterval: 12)
         if !apiKey { request.setValue("Bearer " + key, forHTTPHeaderField: "Authorization") }
-        let (data, response) = try await http.data(for: request)
-        guard let response = response as? HTTPURLResponse else { throw Failure.response }
+        let (data, response) = try await http.data(for: request, limit: 8_000_000)
         if response.statusCode == 401 || response.statusCode == 403 { throw Failure.credentials }
-        guard response.statusCode == 200, data.count <= 8_000_000, let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure.response }
+        guard response.statusCode == 200, let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure.response }
         return object
     }
 

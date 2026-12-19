@@ -5,10 +5,12 @@ edition = "2021"
 
 [dependencies]
 base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 getrandom = "0.3"
 hmac = "0.12"
 percent-encoding = "2.3"
+quick-xml = "0.42"
 regex = "1"
 reqwest = { version = "0.12", default-features = false, features = ["json", "multipart", "rustls-tls", "gzip", "brotli", "http2"] }
 serde = { version = "1", features = ["derive"] }

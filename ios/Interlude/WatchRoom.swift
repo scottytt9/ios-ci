@@ -21,50 +21,6 @@ struct RoomNetwork {
     }
 }
 
-struct RoomSource: Equatable, Sendable {
-    let id: String
-    let hash: String?
-    let filename: String?
-    let release: String?
-    let url: String?
-
-    var displayName: String { filename ?? release ?? "a new source" }
-
-    var dictionary: [String: Any] {
-        var dict: [String: Any] = ["id": id]
-        if let hash { dict["hash"] = hash }
-        if let filename { dict["filename"] = filename }
-        if let release { dict["release"] = release }
-        if let url { dict["url"] = url }
-        return dict
-    }
-
-    static func clean(_ value: String, limit: Int) -> String {
-        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.unicodeScalars.contains(where: { $0.value < 32 || $0.value == 127 }) else { return "" }
-        return trimmed.utf16.count <= limit ? trimmed : ""
-    }
-
-    static func read(_ value: Any?) -> RoomSource? {
-        guard let dict = value as? [String: Any],
-              let rawID = dict["id"] as? String else { return nil }
-        let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard RoomInvite.isRoomID(id) else { return nil }
-        let rawHash = (dict["hash"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let hash = rawHash.flatMap { $0.range(of: "^[a-f0-9]{40}$", options: .regularExpression) != nil ? $0 : nil }
-        let filename = (dict["filename"] as? String).map { clean($0, limit: 260) }.flatMap { $0.isEmpty ? nil : $0 }
-        let release = (dict["release"] as? String).map { clean($0, limit: 260) }.flatMap { $0.isEmpty ? nil : $0 }
-        let url: String? = (dict["url"] as? String).flatMap { raw in
-            let cleaned = clean(raw, limit: 1024)
-            guard !cleaned.isEmpty, let parsed = TorBox.playbackURL(cleaned), let host = parsed.host?.lowercased(),
-                  host != "tb-cdn.st", !host.hasSuffix(".tb-cdn.st"), !host.hasSuffix(".torbox.app") else { return nil }
-            return parsed.absoluteString
-        }
-        guard hash != nil || filename != nil || release != nil || url != nil else { return nil }
-        return RoomSource(id: id, hash: hash, filename: filename, release: release, url: url)
-    }
-}
-
 @MainActor
 @Observable
 final class WatchRoom: NSObject {
@@ -124,28 +80,40 @@ final class WatchRoom: NSObject {
     private(set) var latestReaction: ReactionBurst?
     private(set) var latestChat: ChatToast?
     private(set) var suggestion: Snapshot?
-    private(set) var incomingSource: RoomSource?
+    private(set) var incomingSource: RoomSourceChange?
     private var localSource: RoomSource?
-    private var seenSourceId = ""
+    private var sourceTracker = RoomSourceTracker()
+    private var linkedSourceID: String?
     private var dismissed = ""
     private var publishedMedia = ""
     var displayName = UserDefaults.standard.string(forKey: "interlude-room-name") ?? "" {
         didSet { UserDefaults.standard.set(displayName, forKey: "interlude-room-name") }
     }
     var offer: Snapshot? {
-        guard connected, let value = hosts ? suggestion : snapshot, value.title != nil,
+        guard connected, let value = hosts ? suggestion : snapshot, value.title != nil || value.source != nil,
               !value.media.isEmpty, value.media != linked, value.media != dismissed else { return nil }
         return value
     }
     func dismissOffer(_ media: String) { dismissed = media }
 
-    func acknowledgeSource(_ id: String) {
-        if incomingSource?.id == id { incomingSource = nil }
+    func acknowledgeSource(_ change: RoomSourceChange, exact: Bool = true) {
+        guard connected, incomingSource == change else { return }
+        incomingSource = nil
+        if hosts {
+            if exact { localSource = change.source }
+        } else {
+            linkedSourceID = change.source.id
+            if let snapshot, snapshot.media == change.media { playback?(snapshot) }
+        }
     }
 
     func setLocalSource(_ source: RoomSource?) {
         localSource = source
-        if let source { seenSourceId = source.id }
+        if hosts { incomingSource = nil }
+    }
+
+    func setLocalSourceIfMissing(_ source: RoomSource?) {
+        if localSource == nil { setLocalSource(source) }
     }
 
     func shareSource(hash: String?, filename: String?, release: String?, url: String?) {
@@ -157,15 +125,30 @@ final class WatchRoom: NSObject {
             "release": release ?? "",
             "url": url ?? "",
         ]
-        guard let built = RoomSource.read(raw) else { return }
-        localSource = built
-        seenSourceId = built.id
-        guard connected else { return }
-        addActivity("You switched source to \(built.displayName).")
-        if !hosts {
-            let media = !linked.isEmpty ? linked : (snapshot?.media.isEmpty == false ? snapshot!.media : UUID().uuidString.lowercased())
-            send(["kind": "control", "action": "source", "media": media, "time": 0, "source": built.dictionary])
+        guard let built = RoomSource.read(raw), url == nil || built.url != nil else {
+            setLocalSource(nil)
+            return
         }
+        localSource = built
+        guard connected, hosts || !linked.isEmpty else { return }
+        incomingSource = nil
+        addActivity("You switched source to \(built.displayName).")
+        if hosts {
+            _ = sourceTracker.record(built, media: publishedMedia)
+        } else {
+            linkedSourceID = built.id
+            send(["kind": "control", "action": "source", "media": linked, "time": 0, "source": built.dictionary])
+        }
+    }
+
+    private func queueSource(_ change: RoomSourceChange) {
+        guard incomingSource != change else { return }
+        if !hosts {
+            reportBuffer(false)
+            playback?(nil)
+        }
+        addActivity("\(friend.isEmpty ? "Your friend" : friend) switched source to \(change.source.displayName).")
+        incomingSource = change
     }
 
     static func clean(_ value: String, limit: Int) -> String {
@@ -245,6 +228,7 @@ final class WatchRoom: NSObject {
     private var relayReconnectAttempt = 0
     private static let relayBackoffMs: [UInt64] = [1_500, 3_000, 5_000, 8_000]
     private var hostedVoiceKey: String?
+    private var hostedVoiceAttempt = 0
     private var voiceRequest: String?
     private var voiceReply: CheckedContinuation<(String, String), Error>?
     private var voiceTimeout: Task<Void, Never>?
@@ -260,6 +244,10 @@ final class WatchRoom: NSObject {
     var connected: Bool { state == .connected }
 
     func begin(network: RoomNetwork, invitation: String? = nil, relayEndpoint: String = "", voiceHostingKey: String = "") async throws {
+        if invitation == nil, !network.lan, relayEndpoint.isEmpty, let secret = TorBox.key(account: "Private sync") {
+            startRelay(try RoomRelay(endpoint: "192.0.2.1", incoming: nil, hostingKey: secret), host: true)
+            return
+        }
         if invitation.map(RoomRelay.isInvite) == true ||
             (invitation == nil && !relayEndpoint.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty) {
             startRelay(try RoomRelay(endpoint: relayEndpoint, incoming: invitation, hostingKey: voiceHostingKey), host: invitation == nil)
@@ -362,7 +350,8 @@ final class WatchRoom: NSObject {
         suggestion = nil
         incomingSource = nil
         localSource = nil
-        seenSourceId = ""
+        sourceTracker = RoomSourceTracker()
+        linkedSourceID = nil
         dismissed = ""
         publishedMedia = ""
         linked = ""
@@ -373,7 +362,7 @@ final class WatchRoom: NSObject {
         clockOffset = 0
         bestRoundTrip = .max
         state = .idle
-        audio.stop()
+        audio.stop(restoreVideo: !hostedVoice.isUsingAudio)
     }
 
     func heartbeat() {
@@ -384,7 +373,11 @@ final class WatchRoom: NSObject {
 
     func publish(media: String, time: Double, playing: Bool, title: RoomTitle?, hold: String?, intent: Bool, seek: Int) {
         guard connected, hosts else { return }
-        if !media.isEmpty, media != publishedMedia, let title { addActivity("You opened \(title.name).") }
+        if media != publishedMedia {
+            incomingSource = nil
+            _ = sourceTracker.record(localSource, media: media)
+            if !media.isEmpty, let title { addActivity("You opened \(title.name).") }
+        }
         publishedMedia = media
         var message: [String: Any] = ["kind": "state", "media": media, "time": Int64(max(0, time) * 1000),
                                       "playing": playing, "clock": RoomInvite.uptime(), "intent": intent, "seek": seek]
@@ -395,24 +388,33 @@ final class WatchRoom: NSObject {
     }
 
     func request(_ action: String, time: Double = 0) {
-        guard connected, !hosts, !linked.isEmpty, linked == snapshot?.media else { return }
+        guard connected, !hosts, !linked.isEmpty, linked == snapshot?.media, incomingSource == nil else { return }
         send(["kind": "control", "action": action, "media": linked, "time": Int64(max(0, time) * 1000)])
     }
 
-    func link() {
+    func link(loadedSource: RoomSource? = nil) {
         guard connected, !hosts, let snapshot, !snapshot.media.isEmpty else { return }
+        if linked == snapshot.media, loadedSource == nil { return }
         linked = snapshot.media
+        linkedSourceID = loadedSource?.id
+        if let change = sourceTracker.change(after: linkedSourceID) {
+            queueSource(change)
+            return
+        }
+        incomingSource = nil
         playback?(snapshot)
     }
 
     func reportBuffer(_ waiting: Bool) {
-        guard connected, !hosts, !linked.isEmpty else { return }
+        guard connected, !hosts, !linked.isEmpty, !waiting || incomingSource == nil else { return }
         send(["kind": "buffer", "media": linked, "waiting": waiting])
     }
 
     func unlink() {
         reportBuffer(false)
         linked = ""
+        linkedSourceID = nil
+        incomingSource = nil
     }
 
     func target(_ snapshot: Snapshot) -> Double {
@@ -539,10 +541,13 @@ final class WatchRoom: NSObject {
                 if !host, let target = relayTarget, relayReconnectAttempt < Self.relayBackoffMs.count {
                     let delayMs = Self.relayBackoffMs[relayReconnectAttempt]
                     relayReconnectAttempt += 1
+                    let wasConnected = connected
                     leaveHostedVoice()
                     voiceReady = false
                     waitingMedia = nil
+                    resetRemoteSources()
                     state = .connecting
+                    if wasConnected { onDisconnect?() }
                     relayReconnect?.cancel()
                     relayReconnect = Task { [weak self] in
                         try? await Task.sleep(for: .milliseconds(delayMs))
@@ -563,19 +568,29 @@ final class WatchRoom: NSObject {
         friend = ""
         suggestion = nil
         incomingSource = nil
-        localSource = nil
-        seenSourceId = ""
         dismissed = ""
+        resetRemoteSources()
         leaveHostedVoice()
         if relayed { voiceReady = false }
         waitingMedia = nil
         state = .disconnected
-        audio.stop()
+        audio.stop(restoreVideo: !hostedVoice.isUsingAudio)
         if wasConnected { onDisconnect?() }
+    }
+
+    private func resetRemoteSources() {
+        guard !hosts else { return }
+        snapshot = nil
+        incomingSource = nil
+        sourceTracker = RoomSourceTracker()
+        bestRoundTrip = .max
+        clockOffset = 0
     }
 
     func joinHostedVoice() async throws {
         guard connected, voiceReady, let key = hostedVoiceKey, let socket = relaySocket, !hostedVoice.joined else { return }
+        hostedVoiceAttempt += 1
+        let ticket = hostedVoiceAttempt
         let access: (String, String) = try await withCheckedThrowingContinuation { continuation in
             finishVoiceRequest(nil)
             let request = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
@@ -587,13 +602,13 @@ final class WatchRoom: NSObject {
                 if !Task.isCancelled { self?.finishVoiceRequest(nil) }
             }
         }
-        guard relaySocket === socket, connected else { return }
+        guard hostedVoiceAttempt == ticket, relaySocket === socket, connected else { return }
         try await hostedVoice.join(url: access.0, token: access.1, key: key)
     }
 
     func leaveHostedVoice() {
+        hostedVoiceAttempt += 1
         finishVoiceRequest(nil)
-        if hostedVoice.joined { audio.prepareVideo() }
         hostedVoice.leave()
     }
 
@@ -601,13 +616,17 @@ final class WatchRoom: NSObject {
         guard data.count <= 4096, let message = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               let kind = message["kind"] as? String else { return false }
         if kind == "relay-features" {
+            if relaySocket?.originalRequest?.url?.host == "192.0.2.1",
+               let key = message["voiceKey"] as? String, key.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil {
+                hostedVoiceKey = key
+            }
             voiceReady = hostedVoiceKey != nil && message["voice"] as? Bool == true
             return true
         }
         guard kind == "voice-token" || kind == "voice-unavailable" else { return false }
         guard let request = voiceRequest, message["request"] as? String == request else { return true }
         if let url = message["url"] as? String,
-           url.range(of: "^wss://[a-z0-9-]+\\.livekit\\.cloud$", options: .regularExpression) != nil,
+           url == "wss://192.0.2.1" || url.range(of: "^wss://[a-z0-9-]+\\.livekit\\.cloud$", options: .regularExpression) != nil,
            let token = message["token"] as? String, token.utf8.count <= 2048 {
             finishVoiceRequest((url, token))
         } else { finishVoiceRequest(nil) }
@@ -688,45 +707,47 @@ final class WatchRoom: NSObject {
                 let estimate = clock - lastPing - roundTrip / 2
                 clockOffset = firstSync ? estimate : clockOffset + (estimate - clockOffset) / 4
                 bestRoundTrip = min(bestRoundTrip, roundTrip)
-                if firstSync, !linked.isEmpty, let snapshot, linked == snapshot.media {
+                if firstSync, !linked.isEmpty, let snapshot, linked == snapshot.media, incomingSource == nil {
                     playback?(snapshot)
                 }
             }
         case "state" where !hosts:
             guard media.isEmpty || RoomInvite.isRoomID(media),
                   let playing = message["playing"] as? Bool, let clock = message["clock"] as? Int64,
-                  clock >= 0, clock < Int64.max / 2 else { return }
+                  clock >= (snapshot?.clock ?? 0), clock < Int64.max / 2 else { return }
             let hold = message["hold"] as? String
-            let source = RoomSource.read(message["source"])
+            let source = media.isEmpty ? nil : RoomSource.read(message["source"])
+            let previous = snapshot
+            let sourceChanged = sourceTracker.record(source, media: media)
+            guard source?.id == sourceTracker.source?.id else { return }
             let value = Snapshot(media: media, time: time, playing: playing, clock: clock, title: RoomTitle.read(message["title"]),
-                                 source: source,
+                                 source: sourceTracker.source,
                                  hold: hold == "host" || hold == "guest" ? hold : nil,
                                  intent: message["intent"] as? Bool, seek: (message["seek"] as? Int).flatMap { (0...2_147_483_647).contains($0) ? $0 : nil })
-            if snapshot?.media != media && linked != media {
-                linked = ""
+            if !linked.isEmpty, linked != media || (previous?.source != nil && value.source == nil) {
+                unlink()
+                dismissed = ""
                 playback?(nil)
             }
-            if !media.isEmpty, snapshot?.media != media, let title = value.title {
+            if !media.isEmpty, previous?.media != media, let title = value.title {
                 addActivity("\(friend.isEmpty ? "Your friend" : friend) opened \(title.name).")
             }
             snapshot = value
-            if let source, source.id != seenSourceId, !linked.isEmpty && linked == media {
-                seenSourceId = source.id
-                addActivity("\(friend.isEmpty ? "Your friend" : friend) switched source to \(source.displayName).")
-                incomingSource = source
+            guard !linked.isEmpty, linked == media else { return }
+            if sourceChanged {
+                if let change = sourceTracker.change(after: linkedSourceID) { queueSource(change) }
+                else { incomingSource = nil }
             }
-            if !linked.isEmpty && linked == media { playback?(value) }
+            if incomingSource == nil { playback?(value) }
         case "buffer" where hosts:
-            guard RoomInvite.isRoomID(media), let waiting = message["waiting"] as? Bool else { return }
+            guard RoomInvite.isRoomID(media), media == publishedMedia, let waiting = message["waiting"] as? Bool else { return }
             if waiting && waitingMedia != media { waitingMedia = media; onBuffer?(media, true) }
             else if !waiting && waitingMedia == media { waitingMedia = nil; onBuffer?(media, false) }
         case "control" where hosts:
-            if RoomInvite.isRoomID(media), let action = message["action"] as? String {
-                if action == "source", let source = RoomSource.read(message["source"]), source.id != seenSourceId {
-                    seenSourceId = source.id
-                    localSource = source
-                    addActivity("\(friend.isEmpty ? "Your friend" : friend) switched source to \(source.displayName).")
-                    incomingSource = source
+            if RoomInvite.isRoomID(media), media == publishedMedia, let action = message["action"] as? String {
+                if action == "source", let source = RoomSource.read(message["source"]), sourceTracker.record(source, media: media),
+                   let change = sourceTracker.change(after: localSource?.id) {
+                    queueSource(change)
                 } else if ["play", "pause", "seek"].contains(action) {
                     control?(action, time, media)
                 }

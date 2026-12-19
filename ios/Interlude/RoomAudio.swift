@@ -9,15 +9,22 @@ final class RoomAudio: ObservableObject {
     @Published private(set) var output = "System audio"
     @Published private(set) var input = ""
     @Published private(set) var notice = ""
+    var voiceVolume: Double = 1 {
+        didSet { speaker?.volume = Float(voiceVolume) }
+    }
 
     var send: ((Data) -> Void)?
     var headphonesDisconnected: (() -> Void)?
+    var interruptionChanged: ((Bool, Bool) -> Void)?
+    private(set) var interrupted = false
+    private var needsVideoActivation = false
     private let session = AVAudioSession.sharedInstance()
     private var engine: AVAudioEngine?
     private var speaker: AVAudioPlayerNode?
     private var tapInstalled = false
     private var pending = 0
     private var generation = 0
+    private var microphoneRequest = 0
     private var notifications: [NSObjectProtocol] = []
     private var routeTask: Task<Void, Never>?
     private let voiceFormat = AVAudioFormat(standardFormatWithSampleRate: VoiceFrames.rate, channels: 1)!
@@ -28,11 +35,11 @@ final class RoomAudio: ObservableObject {
             Task { @MainActor in self?.routeChanged(event) }
         })
         notifications.append(center.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: .main) { [weak self] event in
-            let reason = (event.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue
+            guard let value = (event.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue,
+                  let type = AVAudioSession.InterruptionType(rawValue: value) else { return }
+            let options = (event.userInfo?[AVAudioSessionInterruptionOptionKey] as? NSNumber)?.uintValue ?? 0
             Task { @MainActor in
-                guard let self, reason == AVAudioSession.InterruptionType.began.rawValue else { return }
-                self.stop()
-                self.notice = "Audio was interrupted. Enable voice audio or your microphone again when ready."
+                self?.handleInterruption(type, mayResume: AVAudioSession.InterruptionOptions(rawValue: options).contains(.shouldResume))
             }
         })
     }
@@ -42,13 +49,21 @@ final class RoomAudio: ObservableObject {
     }
 
     func prepareVideo() {
-        guard !microphone && !listening else { return }
-        do { try configureSession(capture: false); updateRoute() }
-        catch { notice = "Unable to activate audio. Check the output in Control Centre." }
+        guard !interrupted, !microphone, !listening else { return }
+        _ = activateVideo()
+    }
+
+    func resumeVideoOnRequest(usingHostedAudio: Bool) -> Bool {
+        guard needsVideoActivation else { return true }
+        guard !usingHostedAudio else { return false }
+        // iOS may never send an end event if the app was suspended during the interruption.
+        guard activateVideo() else { return false }
+        interrupted = false
+        return true
     }
 
     func listen() {
-        guard !listening else { return }
+        guard !listening, resumeVideoOnRequest(usingHostedAudio: false) else { return }
         notice = ""
         do {
             try rebuild(capture: false)
@@ -57,9 +72,11 @@ final class RoomAudio: ObservableObject {
     }
 
     func enableMicrophone(allowed: @escaping () -> Bool) async {
-        guard !microphone, allowed() else { return }
+        guard !interrupted, !microphone, allowed() else { return }
+        microphoneRequest += 1
+        let ticket = microphoneRequest
         let granted = await AVAudioApplication.requestRecordPermission()
-        guard allowed() else { return }
+        guard microphoneRequest == ticket, !interrupted, allowed() else { return }
         notice = ""
         guard granted else { notice = "Enable microphone access for Interlude in Settings."; return }
         do {
@@ -72,6 +89,7 @@ final class RoomAudio: ObservableObject {
     }
 
     func muteMicrophone() {
+        microphoneRequest += 1
         guard microphone else { return }
         microphone = false
         do { try rebuild(capture: false) }
@@ -95,12 +113,45 @@ final class RoomAudio: ObservableObject {
         if !speaker.isPlaying { speaker.play() }
     }
 
-    func stop() {
+    func stop(restoreVideo: Bool = true) {
         routeTask?.cancel()
+        microphoneRequest += 1
         microphone = false
         listening = false
         disposeEngine()
-        prepareVideo()
+        updateRoute()
+        if restoreVideo { prepareVideo() }
+    }
+
+    private func handleInterruption(_ type: AVAudioSession.InterruptionType, mayResume: Bool) {
+        switch type {
+        case .began:
+            guard !interrupted else { return }
+            interrupted = true
+            needsVideoActivation = true
+            let wasUsingVoice = microphone || listening
+            stop()
+            if wasUsingVoice {
+                notice = "Audio was interrupted. Enable voice audio or your microphone again when ready."
+            }
+            interruptionChanged?(true, false)
+        case .ended:
+            guard interrupted else { return }
+            interrupted = false
+            interruptionChanged?(false, mayResume)
+        @unknown default: break
+        }
+    }
+
+    private func activateVideo() -> Bool {
+        do {
+            try configureSession(capture: false)
+            updateRoute()
+            return true
+        } catch {
+            notice = "Unable to activate audio. Check the output in Control Centre."
+            return false
+        }
     }
 
     private func fail() {
@@ -119,11 +170,12 @@ final class RoomAudio: ObservableObject {
             try session.setCategory(.playback, mode: .moviePlayback)
         }
         try session.setActive(true)
+        needsVideoActivation = false
         if capture, let lastBluetooth {
             let headset = session.availableInputs?.first {
                 $0.portType == .bluetoothHFP && $0.portName == lastBluetooth.portName
             }
-            if let headset { try session.setPreferredInput(headset) }
+            if let headset { try? session.setPreferredInput(headset) }
         }
     }
 
@@ -132,6 +184,7 @@ final class RoomAudio: ObservableObject {
         try configureSession(capture: capture)
         let mixer = AVAudioEngine()
         let player = AVAudioPlayerNode()
+        player.volume = Float(voiceVolume)
         engine = mixer
         speaker = player
         if capture && processVoice { try mixer.inputNode.setVoiceProcessingEnabled(true) }
@@ -184,7 +237,7 @@ final class RoomAudio: ObservableObject {
            let oldRoute = event.userInfo?[AVAudioSessionRouteChangePreviousRouteKey] as? AVAudioSessionRouteDescription,
            oldRoute.outputs.contains(where: { [.bluetoothHFP, .bluetoothA2DP, .bluetoothLE, .headphones].contains($0.portType) }),
            session.currentRoute.outputs.allSatisfy({ [.builtInSpeaker, .builtInReceiver].contains($0.portType) }) {
-            stop()
+            stop(restoreVideo: false)
             notice = "Headphones disconnected. Playback paused and voice audio muted."
             headphonesDisconnected?()
             return

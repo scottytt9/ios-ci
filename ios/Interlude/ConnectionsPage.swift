@@ -24,6 +24,15 @@ enum PlaybackService: String, CaseIterable, Identifiable {
         }
     }
 
+    /// What the connection adds. Every one is optional.
+    var purpose: String {
+        switch self {
+        case .tmdb: "Browse and search films and series, with recommendations, details and Up next."
+        case .torbox: "Play catalogue titles and your downloads from your TorBox account."
+        case .addon: "Finds releases for titles that aren’t in TorBox yet, so Play can start them. Works with TorBox."
+        }
+    }
+
     var icon: String {
         switch self {
         case .tmdb: "film.stack"
@@ -85,11 +94,9 @@ struct ConnectionsPage: View {
 
     var body: some View {
         Form {
-            if finishSetup != nil {
-                Section {
-                    Text("Connect your catalogue, playback account, and stream search to get started.")
-                        .foregroundStyle(.secondary)
-                }
+            Section {
+                Text("All optional — connect only what you use. Without any, you can still open your own videos and links and watch together.")
+                    .foregroundStyle(.secondary)
             }
             ForEach(PlaybackService.allCases) { service in
                 Section {
@@ -112,15 +119,18 @@ struct ConnectionsPage: View {
                     if let error = errors[service] { Text(error).foregroundStyle(.orange).font(.footnote) }
                     if service == .tmdb { Link("Get a TMDB key", destination: URL(string: "https://www.themoviedb.org/settings/api")!) }
                     if service == .torbox { Link("Find your TorBox key", destination: URL(string: "https://torbox.app/settings")!) }
-                } header: { Label(service.title, systemImage: service.icon) }
+                } header: {
+                    HStack {
+                        Label(service.title, systemImage: service.icon)
+                        Spacer()
+                        Text(connections.connected.contains(service) ? "Connected" : "Optional")
+                    }
+                } footer: { Text(service.purpose) }
             }
+            if finishSetup == nil { TraktConnectionSection() }
             if let finishSetup {
                 Section {
-                    if connections.complete {
-                        Button("Go to Discover", action: finishSetup).disabled(pending != nil)
-                    } else {
-                        Button("Set up later", action: finishSetup).disabled(pending != nil)
-                    }
+                    Button(connections.connected.isEmpty ? "Skip for now" : "Done", action: finishSetup).disabled(pending != nil)
                 }
             }
         }

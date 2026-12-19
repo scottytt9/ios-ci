@@ -177,8 +177,10 @@ struct TorBox {
     }
 
     static func playbackURL(_ value: String) -> URL? {
-        guard let url = URL(string: value.trimmingCharacters(in: .whitespacesAndNewlines)),
-              url.scheme?.lowercased() == "https", url.host != nil, url.user == nil, url.password == nil else { return nil }
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }),
+              let url = URL(string: trimmed), let host = url.host, !host.isEmpty,
+              url.scheme?.lowercased() == "https", url.user == nil, url.password == nil else { return nil }
         return url
     }
 

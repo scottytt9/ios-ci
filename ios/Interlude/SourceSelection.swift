@@ -104,32 +104,19 @@ enum SourceSelection {
         return selection.media.kind == "movie" && ready.count == 1 ? ready.first : nil
     }
 
-    static func match(_ files: [SourceVideo], source: RoomSource, for selection: HistoryEntry.Playback?) -> SourceVideo? {
-        let targetName = source.filename?.lowercased()
-        let targetRelease = source.release?.lowercased()
-        if let hash = source.hash {
-            let byHash = files.filter { $0.hash?.lowercased() == hash }
-            if !byHash.isEmpty {
-                if let targetName, let exact = byHash.first(where: { $0.title.lowercased() == targetName }) { return exact }
-                if let selection, let matched = best(byHash, for: selection) { return matched }
-                if byHash.count == 1 { return byHash.first }
-            }
+    static func match(_ files: [SourceVideo], source: RoomSource, for selection: HistoryEntry.Playback?, attached: Bool = false) -> SourceVideo? {
+        let candidates = files.map { video in
+            RoomSource.File(hash: video.hash, filename: video.title, release: video.collection,
+                            playable: source.filename != nil || rank(video.title) >= 0,
+                            matchesTitle: source.filename == nil && (selection.map(video.matches) ?? false))
         }
-        if let targetName, let exact = files.first(where: { $0.title.lowercased() == targetName }) { return exact }
-        if let targetRelease {
-            let byRelease = files.filter { $0.collection.lowercased() == targetRelease }
-            if !byRelease.isEmpty {
-                if let selection, let matched = best(byRelease, for: selection) { return matched }
-                if byRelease.count == 1 { return byRelease.first }
-            }
-        }
-        return nil
+        return source.match(candidates, attached: attached, episode: selection?.episode != nil).map { files[$0] }
     }
 
     static func resolve(source: RoomSource, for selection: HistoryEntry.Playback?) async throws -> (SourceVideo, URL)? {
         guard let key = TorBox.key() else { return nil }
         if let files = try? await TorBox.library(key: key),
-           let file = match(files, source: source, for: selection),
+           !Task.isCancelled, let file = match(files, source: source, for: selection),
            let url = try? await TorBox.url(for: file) {
             return (file, url)
         }
@@ -137,21 +124,25 @@ enum SourceSelection {
         guard let hash = source.hash else { return nil }
         let release = TorrentRelease(hash: hash, index: nil, filename: source.filename, name: source.displayName, description: "", cached: true)
         let ready = try await TorrentSources.add(release)
-        let picked = match(ready, source: source, for: selection)
-            ?? selection.flatMap { best(ready, for: $0) }
-            ?? ready.first
-        guard let picked else { return nil }
+        try Task.checkCancellation()
+        guard let picked = match(ready, source: source, for: selection, attached: true) else { return nil }
         return (picked, try await TorBox.url(for: picked))
     }
 
-    static func resolve(_ selection: HistoryEntry.Playback, maySearch: Bool, preferredSource: RoomSource? = nil) async throws -> (SourceVideo, URL)? {
-        if let preferredSource, let matched = try? await resolve(source: preferredSource, for: selection) { return matched }
+    static func resolve(_ selection: HistoryEntry.Playback, maySearch: Bool) async throws -> (SourceVideo, URL)? {
         let remembered = SourceVideo.remembered(for: selection.id) ?? SourceVideo.reference(for: selection)
         if let remembered, let url = try? await TorBox.url(for: remembered) { return (remembered, url) }
         try Task.checkCancellation()
         guard let key = TorBox.key() else { return nil }
-        if let files = try? await TorBox.library(key: key), let file = best(files, for: selection),
-           let url = try? await TorBox.url(for: file) { return (file, url) }
+        if var files = try? await TorBox.library(key: key) {
+            files.removeAll { $0.id == remembered?.id }
+            for _ in 0..<2 {
+                try Task.checkCancellation()
+                guard let file = best(files, for: selection) else { break }
+                if let url = try? await TorBox.url(for: file) { return (file, url) }
+                files.removeAll { $0.id == file.id }
+            }
+        }
         try Task.checkCancellation()
         guard maySearch, selection.media.kind == "movie" || selection.episode != nil,
               let file = try await cached(for: selection) else { return nil }

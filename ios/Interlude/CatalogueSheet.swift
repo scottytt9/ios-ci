@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @MainActor
 struct CataloguePage: View {
@@ -7,9 +8,13 @@ struct CataloguePage: View {
     var searchOnly = false
     let openConnections: () -> Void
     let openRoom: () -> Void
+    let openFile: () -> Void
+    let openLink: () -> Void
+    let importProfile: () -> Void
     let play: (HistoryEntry.Playback, Bool) -> Void
     @State private var shelf: Catalogue.Shelf = .trending
     @State private var query = ""
+    @State private var submittedShortQuery = ""
     @State private var genre: Int?
     @State private var genres: [CatalogueGenre] = []
     @State private var titles: [CatalogueTitle] = []
@@ -17,283 +22,611 @@ struct CataloguePage: View {
     @State private var page = 1
     @State private var more = false
     @State private var error = ""
+    @State private var failedRequest: Request?
+    @State private var retryFirstPage = true
     @State private var busy = false
     @State private var loadedRequest: Request?
     @State private var loadID: UUID?
-    @State private var moviePicks: [CatalogueTitle] = []
-    @State private var seriesPicks: [CatalogueTitle] = []
-    @State private var topPicks: [CatalogueTitle] = []
-    @State private var recPicks: [CatalogueTitle] = []
-    @State private var heroLogos: [String: String] = [:]
+    @State private var loadingRequest: Request?
+    @State private var requestTask: Task<Catalogue.Page, Error>?
+    @State private var surprise: CatalogueTitle?
+    @State private var homePicks: [Catalogue.Shelf: [CatalogueTitle]] = [:]
+    @State private var failedHomeShelves: Set<Catalogue.Shelf> = []
+    @State private var homeLoadID: UUID?
+    @State private var recommendationCandidates: [RecommendationKind: [RecommendationProfile.Candidate]] = [:]
+    @State private var recommendationKind: RecommendationKind = .movie
+    @State private var recommendationGenres: [RecommendationKind: Set<Int>] = [:]
+    @State private var moreRecommendationVariety = false
+    @State private var visibleRecommendationCount: [RecommendationKind: Int] = [:]
+    @State private var recommendationLoad: UUID?
+    @State private var loadedRecommendationSignature: [[String]]?
+    @State private var recentlyHidden: HistoryEntry.Playback.Media?
+    @ScaledMetric(relativeTo: .subheadline) private var posterWidth = 118.0
     @State private var recentSearches: [String] = UserDefaults.standard.stringArray(forKey: "recent-searches") ?? []
 
-    private struct Request: Equatable { let shelf: Catalogue.Shelf; let query: String; let genre: Int?; let connected: Bool }
-    private var seed: HistoryEntry.Playback.Media? {
-        (history.entries.filter(\.complete).map(\.playback.media) + history.list).first {
-            ($0.kind == "movie" || $0.kind == "tv") && $0.id != nil && $0.provider != "tvmaze"
-        }
+    private struct Request: Equatable {
+        let shelf: Catalogue.Shelf
+        let query: String
+        let genre: Int?
+        let canFetch: Bool
+    }
+    private static let homeShelves: [(Catalogue.Shelf, String)] = [
+        (.movies, "Popular Movies"), (.shows, "Popular TV Shows"), (.topRated, "Top Rated Movies"),
+    ]
+    private var recommendationProfile: RecommendationProfile {
+        let _ = TraktSync.shared.ratingRevision
+        return RecommendationProfile(entries: history.entries, saved: history.list, ratings: TitleRatings.all())
+    }
+    private var recommendationSignature: [[String]] {
+        guard !searchOnly else { return [] }
+        let profile = recommendationProfile
+        guard profile.hasSignals else { return [] }
+        return RecommendationKind.allCases.map { profile.plan(for: $0).signature }
     }
 
     var body: some View {
         NavigationStack {
             Group {
-            if connected {
-                if searchOnly { browse.searchable(text: $query, prompt: "Movies, TV shows, or actors") }
-                else { browse }
-            } else {
-                ScrollView {
-                    if !searchOnly { ContinueWatchingShelf(history: history) { play($0, false) } }
-                    ContentUnavailableView {
-                        Label("Connect your catalogue", systemImage: "film.stack")
-                    } description: {
-                        Text("Add a TMDB key to browse movies and TV shows.")
-                    } actions: {
-                        Button("Open Connections", action: openConnections).buttonStyle(.borderedProminent)
+                if connected {
+                    if searchOnly {
+                        browse.searchable(text: $query, prompt: "Movies, TV shows, or actors")
+                            .onChange(of: query) { _, value in
+                                if !submittedShortQuery.isEmpty, normalizedQuery != submittedShortQuery { submittedShortQuery = "" }
+                                if value.count > 140 { query = String(value.prefix(140)) }
+                            }
+                            .onSubmit(of: .search) {
+                                if normalizedQuery.count == 1 { submittedShortQuery = normalizedQuery }
+                                rememberSearch(normalizedQuery)
+                            }
+                    } else { browse }
+                } else {
+                    ScrollView {
+                        if !searchOnly { ContinueWatchingShelf(history: history) { play($0, false) } }
+                        ContentUnavailableView {
+                            Label(searchOnly ? "Search the catalogue" : "What would you like to watch?", systemImage: "film.stack")
+                        } description: {
+                            Text(searchOnly ? "Connect TMDB to search movies, shows, and people." : "Only TMDB is needed to browse and get personalised picks. Open your own videos and links without an account.")
+                        } actions: {
+                            VStack(spacing: 12) {
+                                Button("Connect TMDB", action: openConnections).buttonStyle(.borderedProminent)
+                                if !searchOnly {
+                                    HStack {
+                                        Button("Open file", systemImage: "folder", action: openFile)
+                                        Button("Video link", systemImage: "link", action: openLink)
+                                    }.buttonStyle(.bordered)
+                                    Button("Import profile file", systemImage: "person.crop.circle.badge.plus", action: importProfile)
+                                }
+                            }
+                        }
                     }
+                    .navigationTitle(searchOnly ? "Search" : "Interlude")
                 }
-                .navigationTitle(searchOnly ? "Search" : "Interlude")
-            }
             }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
                     Button("Watch Together", systemImage: "person.2.wave.2", action: openRoom)
                 }
             }
+            .onChange(of: connected) { _, active in
+                guard !active else { return }
+                requestTask?.cancel()
+                requestTask = nil
+                loadID = nil
+                loadingRequest = nil
+                loadedRequest = nil
+                busy = false
+                titles = []
+                people = []
+                homeLoadID = nil
+                homePicks = [:]
+                failedHomeShelves = []
+                recommendationLoad = nil
+                loadedRecommendationSignature = nil
+                recommendationCandidates = [:]
+                visibleRecommendationCount = [:]
+            }
         }
     }
 
+    private func recentMovies(_ movies: [CatalogueTitle]) -> [CatalogueTitle] {
+        let today = String(Date().ISO8601Format().prefix(10))
+        let cutoff = String(Date().addingTimeInterval(-90 * 86400).ISO8601Format().prefix(10))
+        let recent = movies.filter {
+            guard let date = $0.media.releaseDate else { return false }
+            return date >= cutoff && date <= today
+        }.sorted { ($0.media.releaseDate ?? "") > ($1.media.releaseDate ?? "") }
+        return recent.count >= 3 ? recent : []
+    }
+
+    private var favourites: [CatalogueTitle] {
+        let _ = TraktSync.shared.ratingRevision
+        let saved = Set(history.list.map { $0.key })
+        let watched = Set(history.entries.filter { $0.complete }.map { $0.playback.media.key })
+        return TitleRatings.all().filter { ($0.tier == "A" || $0.tier == "S") && watched.contains($0.media.key) && !saved.contains($0.media.key) }
+            .prefix(12).map { CatalogueTitle(snapshot: $0.media) }
+    }
+
     private var browse: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                if !searchOnly && shelf == .trending && loadedRequest?.shelf == .trending && loadedRequest?.query == "" {
-                    let backdrops = titles.filter { $0.media.backdrop != nil }
-                    let heroItems = Array((backdrops.count >= 2 ? backdrops : titles).prefix(5))
-                    if !heroItems.isEmpty {
-                        heroCarousel(heroItems)
-                    }
-                }
-
-                // Category filter capsules
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(Catalogue.Shelf.allCases) { item in
-                            let active = item == shelf
-                            Button(item.rawValue) { shelf = item; genre = nil }
-                                .font(.subheadline.weight(.semibold))
-                                .padding(.horizontal, 14).padding(.vertical, 8)
-                                .background(active ? Color.accentColor : Color.primary.opacity(0.09), in: .capsule)
-                                .foregroundStyle(active ? accentForeground : .primary)
-                                .buttonStyle(CinemaPressStyle())
-                                .accessibilityAddTraits(active ? [.isSelected] : [])
-                        }
-                    }
-                    .padding(.horizontal)
-                }
-
-                // Netflix-style Home Feed: Hero Carousel -> Category Pills -> Continue Watching -> Top 10 -> Recommended -> Popular Movies/TV/Top Rated
-                if !searchOnly && shelf == .trending {
-                    ContinueWatchingShelf(history: history) { play($0, false) }
-                    if !titles.isEmpty {
-                        posterShelf("Top 10 Trending", items: Array(titles.prefix(10)), ranked: true)
-                    }
-                    posterShelf("Recommended for You", items: recPicks)
-                    posterShelf("Popular Movies", items: moviePicks)
-                    posterShelf("Popular TV Shows", items: seriesPicks)
-                    posterShelf("Top Rated Movies", items: topPicks)
-                }
-
-                if searchOnly && query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !recentSearches.isEmpty {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("Recent searches").font(.headline)
-                            Spacer()
-                            Button("Clear") {
-                                recentSearches = []
-                                UserDefaults.standard.removeObject(forKey: "recent-searches")
-                            }.font(.subheadline)
-                        }.padding(.horizontal)
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 8) {
-                                ForEach(recentSearches, id: \.self) { term in
-                                    Button { query = term } label: {
-                                        Label(term, systemImage: "magnifyingglass")
-                                            .font(.subheadline)
-                                            .padding(.horizontal, 12).padding(.vertical, 7)
-                                            .background(Color.primary.opacity(0.08), in: .capsule)
-                                    }.buttonStyle(.plain)
-                                }
-                            }.padding(.horizontal)
-                        }
-                    }
-                }
-
-                if shelf.kind != nil && query.isEmpty && !genres.isEmpty {
-                    Picker("Genre", selection: $genre) {
-                        Text("All genres").tag(Int?.none)
-                        ForEach(genres) { Text($0.name).tag(Optional($0.id)) }
-                    }.padding(.horizontal)
-                }
-
-                if searchOnly && !people.isEmpty {
-                    VStack(alignment: .leading, spacing: 9) {
-                        Text("People").font(.title3.bold()).padding(.horizontal)
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            LazyHStack(spacing: 12) {
-                                ForEach(people) { person in
-                                    NavigationLink { ActorCredits(actor: person, history: history, play: play) } label: {
-                                        HStack(spacing: 8) {
-                                            CatalogueImage(person.photo, cornerRadius: 20).frame(width: 40, height: 40).clipShape(.circle)
-                                            VStack(alignment: .leading, spacing: 1) {
-                                                Text(person.name).font(.subheadline.weight(.semibold)).lineLimit(1)
-                                                if let role = person.role, !role.isEmpty {
-                                                    Text(role).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
-                                                }
-                                            }
-                                        }
-                                        .padding(.trailing, 12).padding(.leading, 4).padding(.vertical, 4)
-                                        .background(Color.primary.opacity(0.08), in: .capsule)
-                                    }.buttonStyle(.plain)
-                                }
-                            }.padding(.horizontal)
-                        }
-                    }
-                }
-
-                if busy && titles.isEmpty {
-                    if !searchOnly && shelf == .trending { HomeSkeletonView() }
-                    else { ProgressView().frame(maxWidth: .infinity) }
-                }
-                if !error.isEmpty {
-                    ContentUnavailableView {
-                        Label("Catalogue unavailable", systemImage: "wifi.exclamationmark")
-                    } description: { Text(error) } actions: {
-                        Button("Try again") { Task { await load(reset: true) } }.buttonStyle(.bordered)
-                    }
-                }
-                if !busy && titles.isEmpty && people.isEmpty && error.isEmpty {
-                    if query.isEmpty { ContentUnavailableView("No titles found", systemImage: "film.stack") }
-                    else { ContentUnavailableView.search(text: query) }
-                }
-
-                if !titles.isEmpty && (searchOnly || shelf != .trending) {
-                    Text(query.isEmpty ? shelf.rawValue : "Results").font(.title2.bold()).padding(.horizontal)
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 105), spacing: 12)], alignment: .leading, spacing: 18) {
-                        ForEach(titles) { item in
-                            poster(item)
-                                .onAppear {
-                                    if item.id == titles.last?.id, more, !busy {
-                                        Task { await load(reset: false) }
-                                    }
-                                }
-                        }
-                    }
-                    .padding(.horizontal)
-                }
-                if more && (searchOnly || shelf != .trending) {
-                    if busy { ProgressView().frame(maxWidth: .infinity) }
-                    else { Button("Load more") { Task { await load(reset: false) } }.frame(maxWidth: .infinity) }
-                }
-                Text("Movie and TV data by TMDB.").foregroundStyle(.secondary).font(.caption).padding(.horizontal)
-            }.padding(.vertical, 10)
+        ScrollViewReader { scroll in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 18) {
+                    catalogueControls.id("catalogue-controls")
+                    if !searchOnly && shelf == .recommended { allRecommendations }
+                    else { catalogueSections }
+                    Text("Movie and TV data by TMDB.").foregroundStyle(.secondary).font(.caption).padding(.horizontal)
+                }.padding(.vertical, 10)
+            }
+            .onChange(of: shelf) { _, _ in scroll.scrollTo("catalogue-controls", anchor: .top) }
         }
         .background(ProfileTheme.color(history.themes.active.background))
         .navigationTitle(searchOnly ? "Search" : "Interlude")
         .navigationBarTitleDisplayMode(searchOnly ? .large : .inline)
-        .task {
-            guard !searchOnly, moviePicks.isEmpty, seriesPicks.isEmpty else { return }
-            async let movies = try? Catalogue.feed(shelf: .movies, query: "", genre: nil, page: 1, seed: nil)
-            async let series = try? Catalogue.feed(shelf: .shows, query: "", genre: nil, page: 1, seed: nil)
-            async let top = try? Catalogue.feed(shelf: .topRated, query: "", genre: nil, page: 1, seed: nil)
-            async let recs = seed != nil ? (try? Catalogue.feed(shelf: .recommended, query: "", genre: nil, page: 1, seed: seed)) : nil
-            let (movieRes, seriesRes, topRes, recRes) = await (movies, series, top, recs)
-            guard !Task.isCancelled else { return }
-            moviePicks = Array((movieRes?.titles ?? []).prefix(14))
-            seriesPicks = Array((seriesRes?.titles ?? []).prefix(14))
-            topPicks = Array((topRes?.titles ?? []).prefix(14))
-            recPicks = Array((recRes?.titles ?? []).prefix(14))
+        .task(id: shelf == .trending) { await loadHomeShelves() }
+        .task(id: recommendationSignature) {
+            guard !searchOnly else { return }
+            await loadRecommendations()
         }
-        .task(id: shelf) {
+        .task(id: request.query.isEmpty ? shelf.kind : nil) {
             genres = []
-            if let kind = shelf.kind, let loaded = try? await Catalogue.genres(kind: kind), !Task.isCancelled { genres = loaded }
+            if request.query.isEmpty, let kind = shelf.kind, let loaded = try? await Catalogue.genres(kind: kind), !Task.isCancelled {
+                genres = loaded
+            }
         }
-        .task(id: Request(shelf: shelf, query: query, genre: genre, connected: connected)) {
-            let request = Request(shelf: shelf, query: query, genre: genre, connected: connected)
+        .task(id: request) {
+            guard shelf != .recommended, request.canFetch else { requestTask?.cancel(); return }
             guard loadedRequest != request else { return }
-            if !query.isEmpty { try? await Task.sleep(for: .milliseconds(280)) }
-            if !Task.isCancelled { await load(reset: true) }
+            await load(reset: true, debounce: !request.query.isEmpty)
         }
-        .refreshable { await load(reset: true) }
+        .navigationDestination(isPresented: Binding(get: { surprise != nil }, set: { if !$0 { surprise = nil } })) {
+            if let surprise { CatalogueDetail(item: surprise, history: history, play: play) }
+        }
+        .onDisappear { requestTask?.cancel() }
+        .refreshable {
+            if shelf == .recommended { await loadRecommendations(force: true); return }
+            async let recommendations: Void = loadRecommendations(force: true)
+            async let shelves: Void = loadHomeShelves(force: true)
+            await load(reset: true)
+            _ = await (shelves, recommendations)
+        }
+        .safeAreaInset(edge: .bottom) {
+            if let recentlyHidden {
+                HStack {
+                    Text("Recommendation hidden").font(.subheadline)
+                    Spacer(minLength: 4)
+                    Button("Undo") {
+                        history.setRecommendationHidden(recentlyHidden, hidden: false)
+                        self.recentlyHidden = nil
+                    }.font(.subheadline.weight(.semibold))
+                    Button("Dismiss", systemImage: "xmark") { self.recentlyHidden = nil }
+                        .labelStyle(.iconOnly).frame(minWidth: 44, minHeight: 44)
+                }
+                .padding(.horizontal)
+                .background(.regularMaterial)
+            }
+        }
+    }
+
+    private var catalogueControls: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                ForEach(visibleShelves) { item in
+                    let active = item == shelf
+                    Button(searchOnly && item == .trending ? "All" : item.rawValue) { shelf = item; genre = nil }
+                        .font(.subheadline.weight(.semibold))
+                        .padding(.horizontal, 14).padding(.vertical, 8)
+                        .background(active ? Color.accentColor : Color.primary.opacity(0.09), in: .capsule)
+                        .foregroundStyle(active ? accentForeground : .primary)
+                        .buttonStyle(CinemaPressStyle())
+                        .accessibilityAddTraits(active ? [.isSelected] : [])
+                }
+            }
+            .padding(.horizontal)
+        }
+    }
+
+    @ViewBuilder
+    private var catalogueSections: some View {
+        let current = loadedRequest == request
+        let displayedError = failedRequest == request ? error : ""
+        let hasHomeTitles = !searchOnly && shelf == .trending && homePicks.values.contains(where: { !$0.isEmpty })
+        if !searchOnly && shelf == .trending {
+            if current, let feature = titles.first(where: { $0.media.backdrop != nil }) ?? titles.first {
+                featured(feature)
+            }
+            ContinueWatchingShelf(history: history) { play($0, false) }
+            ForEach(RecommendationKind.allCases) { kind in
+                recommendationShelf(kind)
+            }
+            posterShelf("My List", items: history.list.filter { TitleRatings.key($0) != nil }.prefix(16).map { CatalogueTitle(snapshot: $0) })
+            posterShelf("Rediscover favourites", items: favourites)
+            if current { posterShelf("Trending now", items: Array(titles.prefix(10)), ranked: true) }
+            ForEach(Self.homeShelves, id: \.0) { section in
+                let items = homePicks[section.0] ?? []
+                if section.0 == .movies {
+                    let recent = recentMovies(items)
+                    let keys = Set(recent.map { $0.id })
+                    posterShelf("New releases", items: recent)
+                    posterShelf(section.1, items: items.filter { !keys.contains($0.id) })
+                } else {
+                    posterShelf(section.1, items: items)
+                }
+            }
+            if !failedHomeShelves.isEmpty {
+                HStack {
+                    Text("Some shelves couldn’t load.").font(.footnote).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Retry shelves") { Task { await loadHomeShelves() } }
+                        .font(.subheadline.weight(.semibold))
+                        .disabled(homeLoadID != nil)
+                }
+                .padding(.horizontal)
+            }
+        }
+
+        if searchOnly && request.query.isEmpty && !recentSearches.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    Text("Recent searches").font(.headline)
+                    Spacer()
+                    Button("Clear") {
+                        recentSearches = []
+                        UserDefaults.standard.removeObject(forKey: "recent-searches")
+                    }.font(.subheadline)
+                }.padding(.horizontal)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(recentSearches, id: \.self) { term in
+                            Button { query = term } label: {
+                                Label(term, systemImage: "magnifyingglass")
+                                    .font(.subheadline)
+                                    .padding(.horizontal, 12).padding(.vertical, 7)
+                                    .background(Color.primary.opacity(0.08), in: .capsule)
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button("Remove recent search", systemImage: "xmark.circle") {
+                                    recentSearches.removeAll { $0 == term }
+                                    UserDefaults.standard.set(recentSearches, forKey: "recent-searches")
+                                }
+                            }
+                        }
+                    }.padding(.horizontal)
+                }
+            }
+        }
+
+        if shelf.kind != nil && request.query.isEmpty && !genres.isEmpty {
+            Picker("Genre", selection: $genre) {
+                Text("All genres").tag(Int?.none)
+                ForEach(genres) { Text($0.name).tag(Optional($0.id)) }
+            }.padding(.horizontal)
+        }
+
+        if searchOnly && current && !people.isEmpty {
+            VStack(alignment: .leading, spacing: 9) {
+                Text("People").font(.title3.bold()).padding(.horizontal)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 12) {
+                        ForEach(people) { person in
+                            NavigationLink { ActorCredits(actor: person, history: history, play: play).onAppear { rememberSearch(query) } } label: {
+                                HStack(spacing: 8) {
+                                    CatalogueImage(person.photo, cornerRadius: 20).frame(width: 40, height: 40).clipShape(.circle)
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(person.name).font(.subheadline.weight(.semibold)).lineLimit(1)
+                                        if let role = person.role, !role.isEmpty {
+                                            Text(role).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                                        }
+                                    }
+                                }
+                                .padding(.trailing, 12).padding(.leading, 4).padding(.vertical, 4)
+                                .background(Color.primary.opacity(0.08), in: .capsule)
+                            }.buttonStyle(.plain)
+                        }
+                    }.padding(.horizontal)
+                }
+            }
+        }
+
+        if !request.canFetch {
+            Text("Enter at least two characters, or tap Search.").font(.footnote).foregroundStyle(.secondary).padding(.horizontal)
+        } else if !current && displayedError.isEmpty && !hasHomeTitles {
+            if !searchOnly && shelf == .trending { HomeSkeletonView() }
+            else { ProgressView().frame(maxWidth: .infinity) }
+        }
+        if !displayedError.isEmpty {
+            if hasHomeTitles || (current && (!titles.isEmpty || !people.isEmpty)) {
+                HStack {
+                    Text(displayedError).font(.footnote).foregroundStyle(.secondary)
+                    Spacer()
+                    Button("Try again") { Task { await load(reset: retryFirstPage) } }.font(.subheadline.weight(.semibold))
+                }.padding(.horizontal)
+            } else {
+                ContentUnavailableView {
+                    Label("Catalogue unavailable", systemImage: "wifi.exclamationmark")
+                } description: { Text(displayedError) } actions: {
+                    Button("Try again") { Task { await load(reset: retryFirstPage) } }.buttonStyle(.bordered)
+                }
+            }
+        }
+        if current && !busy && titles.isEmpty && people.isEmpty && displayedError.isEmpty && !hasHomeTitles {
+            if request.query.isEmpty { ContentUnavailableView("No titles found", systemImage: "film.stack") }
+            else { ContentUnavailableView.search(text: request.query) }
+        }
+
+        if current && !titles.isEmpty && (searchOnly || shelf != .trending) {
+            Text(request.query.isEmpty ? (shelf == .trending ? "Trending now" : shelf.rawValue) : "Results").font(.title2.bold()).padding(.horizontal)
+            LazyVGrid(columns: [GridItem(.adaptive(minimum: 105), spacing: 12)], alignment: .leading, spacing: 18) {
+                ForEach(titles) { item in
+                    poster(item)
+                        .onAppear {
+                            if item.id == titles.last?.id, more, !busy, displayedError.isEmpty, loadedRequest == request {
+                                Task { await load(reset: false) }
+                            }
+                        }
+                }
+            }
+            .padding(.horizontal)
+        }
+        if more && displayedError.isEmpty && current && (searchOnly || shelf != .trending) {
+            if busy { ProgressView().frame(maxWidth: .infinity) }
+            else { Button("Load more") { Task { await load(reset: false) } }.frame(maxWidth: .infinity) }
+        }
+    }
+
+    private func loadHomeShelves(force: Bool = false) async {
+        guard !searchOnly, shelf == .trending else { return }
+        let wanted = Self.homeShelves.map(\.0).filter { force || homePicks[$0] == nil || failedHomeShelves.contains($0) }
+        guard !wanted.isEmpty else { return }
+        let ticket = UUID()
+        homeLoadID = ticket
+        defer { if homeLoadID == ticket { homeLoadID = nil } }
+        await withTaskGroup(of: (Catalogue.Shelf, Catalogue.Page?).self) { group in
+            for section in wanted {
+                group.addTask { (section, try? await Catalogue.feed(shelf: section, query: "", genre: nil, page: 1)) }
+            }
+            for await (section, result) in group {
+                guard !Task.isCancelled, homeLoadID == ticket else { return }
+                if let result {
+                    homePicks[section] = Array(result.titles.prefix(14))
+                    failedHomeShelves.remove(section)
+                } else {
+                    failedHomeShelves.insert(section)
+                }
+            }
+        }
+    }
+
+    private func loadRecommendations(force: Bool = false) async {
+        guard !searchOnly else { return }
+        let signature = recommendationSignature
+        guard !signature.isEmpty else {
+            recommendationLoad = nil
+            loadedRecommendationSignature = nil
+            recommendationCandidates = [:]
+            return
+        }
+        guard force || loadedRecommendationSignature != signature else { return }
+        if loadedRecommendationSignature != signature { visibleRecommendationCount = [:] }
+        let ticket = UUID()
+        recommendationLoad = ticket
+        defer { if recommendationLoad == ticket { recommendationLoad = nil } }
+        let profile = recommendationProfile
+        await withTaskGroup(of: (RecommendationKind, [RecommendationProfile.Candidate]).self) { group in
+            for kind in RecommendationKind.allCases {
+                let plan = profile.plan(for: kind)
+                group.addTask { (plan.kind, await Catalogue.recommendationCandidates(for: plan)) }
+            }
+            for await (kind, candidates) in group {
+                guard !Task.isCancelled, recommendationLoad == ticket, recommendationSignature == signature else {
+                    group.cancelAll()
+                    return
+                }
+                // Keep the last healthy results if a refresh loses its connection.
+                if !candidates.isEmpty || recommendationCandidates[kind] == nil {
+                    recommendationCandidates[kind] = candidates
+                }
+            }
+        }
+        if !Task.isCancelled, recommendationLoad == ticket, recommendationSignature == signature {
+            loadedRecommendationSignature = signature
+        }
+    }
+
+    private func picks(for kind: RecommendationKind, limit: Int = 30, filtered: Bool = false) -> [RecommendationProfile.Pick] {
+        recommendationProfile.rank(for: kind, candidates: recommendationCandidates[kind] ?? [],
+            hidden: history.hiddenRecommendations, limit: limit,
+            selectedGenres: filtered ? recommendationGenres[kind, default: []] : [],
+            moreVariety: filtered && moreRecommendationVariety)
+    }
+
+    @ViewBuilder
+    private func recommendationShelf(_ kind: RecommendationKind) -> some View {
+        let picks = self.picks(for: kind, limit: 14)
+        let reason = picks.compactMap { $0.reason }.first { value in
+            value.hasPrefix("Because you loved ") && picks.filter { $0.reason == value }.count >= 3
+        }
+        let items = picks.filter { reason == nil || $0.reason != reason }
+        if !items.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack {
+                    Text(kind.shelfTitle).font(.title3.bold()).accessibilityAddTraits(.isHeader)
+                    Spacer()
+                    Button("See all") {
+                        recommendationKind = kind
+                        shelf = .recommended
+                        genre = nil
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .accessibilityLabel("See all \(kind.shelfTitle)")
+                    .frame(minHeight: 44)
+                }
+                .padding(.horizontal)
+                ScrollView(.horizontal) {
+                    LazyHStack(alignment: .top, spacing: 12) {
+                        ForEach(items) { pick in
+                            poster(CatalogueTitle(snapshot: pick.media), recommendation: true)
+                                .frame(width: min(posterWidth, 180))
+                        }
+                    }
+                    .scrollTargetLayout()
+                }
+                .contentMargins(.horizontal, 16, for: .scrollContent)
+                .scrollTargetBehavior(.viewAligned)
+                .scrollIndicators(.hidden)
+            }
+        }
+        if let reason {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(reason).font(.title3.bold()).padding(.horizontal)
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 12) {
+                        ForEach(picks.filter { $0.reason == reason }) { pick in
+                            poster(CatalogueTitle(snapshot: pick.media), recommendation: true).frame(width: min(posterWidth, 180))
+                        }
+                    }.padding(.horizontal)
+                }.scrollIndicators(.hidden)
+            }
+        }
+    }
+
+    private var allRecommendations: some View {
+        let count = visibleRecommendationCount[recommendationKind, default: 24]
+        let items = picks(for: recommendationKind, limit: count + 1, filtered: true)
+        let selected = recommendationGenres[recommendationKind, default: []]
+        let genres = RecommendationProfile.availableGenres(in: recommendationCandidates[recommendationKind] ?? [])
+        return VStack(alignment: .leading, spacing: 14) {
+            Text("Recommended for you").font(.title2.bold()).accessibilityAddTraits(.isHeader)
+            Picker("Recommendation type", selection: $recommendationKind) {
+                ForEach(RecommendationKind.allCases) { Text($0.name).tag($0) }
+            }.pickerStyle(.segmented)
+            if !genres.isEmpty || !selected.isEmpty {
+                HStack {
+                    Menu {
+                        Button("All genres") { recommendationGenres[recommendationKind] = [] }
+                        ForEach(genres) { genre in
+                            Button {
+                                var updated = selected
+                                if updated.remove(genre.id) == nil { updated.insert(genre.id) }
+                                recommendationGenres[recommendationKind] = updated
+                            } label: {
+                                if selected.contains(genre.id) { Label(genre.name, systemImage: "checkmark") }
+                                else { Text(genre.name) }
+                            }
+                        }
+                    } label: {
+                        Label(selected.isEmpty ? "Genres" : "Genres (\(selected.count))", systemImage: "line.3.horizontal.decrease")
+                    }
+                    .menuActionDismissBehavior(.disabled)
+                    Spacer()
+                    Toggle("More variety", isOn: $moreRecommendationVariety).toggleStyle(.button)
+                }
+            }
+            if !items.isEmpty {
+                LazyVGrid(columns: [GridItem(.adaptive(minimum: max(108, min(posterWidth, 155))), spacing: 12)],
+                          alignment: .leading, spacing: 18) {
+                    ForEach(items.prefix(count)) { pick in
+                        poster(CatalogueTitle(snapshot: pick.media), reason: pick.reason, recommendation: true)
+                    }
+                }
+                if items.count > count {
+                    Button("Load more", systemImage: "arrow.down") {
+                        visibleRecommendationCount[recommendationKind] = count + 24
+                    }
+                    .buttonStyle(.bordered)
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                }
+            } else if recommendationLoad != nil {
+                ProgressView("Finding recommendations").frame(maxWidth: .infinity)
+            } else if !selected.isEmpty {
+                ContentUnavailableView {
+                    Label("No picks in these genres yet", systemImage: "sparkles")
+                } description: {
+                    EmptyView()
+                } actions: {
+                    Button("Clear genres") { recommendationGenres[recommendationKind] = [] }
+                }
+            } else if recommendationProfile.hasSignals {
+                ContentUnavailableView {
+                    Label("No picks to show", systemImage: "sparkles")
+                } description: {
+                    Text("Try refreshing for more suggestions.")
+                } actions: {
+                    Button("Refresh") { Task { await loadRecommendations(force: true) } }.buttonStyle(.bordered)
+                }
+            } else {
+                ContentUnavailableView("Recommendations", systemImage: "sparkles",
+                    description: Text("Watch a title or save it to My List to get picks."))
+            }
+        }
+        .padding(.horizontal)
     }
 
     private var accentForeground: Color {
-        let color = UIColor(ProfileTheme.color(history.themes.active.accent))
-        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
-        guard color.getRed(&r, green: &g, blue: &b, alpha: &a) else { return .black }
-        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
-        return lum > 0.38 ? .black : .white
+        ProfileTheme.luminance(history.themes.active.accent) > 0.179 ? .black : .white
     }
 
-    private func heroCarousel(_ items: [CatalogueTitle]) -> some View {
-        TabView {
-            ForEach(items) { item in
-                featured(item)
-            }
-        }
-        .tabViewStyle(.page(indexDisplayMode: items.count > 1 ? .automatic : .never))
-        .frame(height: 390)
+    private var normalizedQuery: String { query.split(whereSeparator: \.isWhitespace).joined(separator: " ") }
+
+    private var request: Request {
+        let term = normalizedQuery
+        return Request(shelf: shelf, query: term, genre: genre, canFetch: connected &&
+            (!searchOnly || term.count != 1 || term == submittedShortQuery))
+    }
+
+    private var visibleShelves: [Catalogue.Shelf] {
+        if searchOnly { return [.trending, .movies, .shows] }
+        return Catalogue.Shelf.allCases.filter { $0 != .recommended || recommendationProfile.hasSignals || shelf == .recommended }
     }
 
     private func featured(_ item: CatalogueTitle) -> some View {
         let saved = history.list.contains { $0.key == item.id }
-        let bg = ProfileTheme.color(history.themes.active.background)
-        let eyebrow = ProfileTheme.readableAccent(history.themes.active.accent)
-        return ZStack(alignment: .bottomLeading) {
-            CatalogueImage(item.media.backdrop ?? item.media.poster, cornerRadius: 20)
-            LinearGradient(colors: [.black.opacity(0.28), .clear, .black.opacity(0.45), bg.opacity(0.96)],
-                           startPoint: .top, endPoint: .bottom)
-            VStack(alignment: .leading, spacing: 8) {
-                Text(item.media.kind == "tv" ? "FEATURED SERIES" : "FEATURED FILM")
-                    .font(.caption2.weight(.heavy)).tracking(1.4).foregroundStyle(eyebrow)
-                StudioLogoView(address: heroLogos[item.id] ?? item.logo, fallback: item.media.title, maxHeight: 72)
-                    .task(id: item.id) {
-                        guard heroLogos[item.id] == nil, item.logo == nil, let id = item.media.id else { return }
-                        if let url = try? await Catalogue.logoURL(kind: item.media.kind, id: id), !Task.isCancelled {
-                            heroLogos[item.id] = url
-                        }
-                    }
-                HStack(spacing: 8) {
-                    if let year = item.media.year, !year.isEmpty { Text(year) }
-                    if let rating = item.media.rating, rating > 0 {
-                        Label(rating.formatted(.number.precision(.fractionLength(1))), systemImage: "star.fill")
-                            .foregroundStyle(.yellow)
-                    }
-                }.font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.88))
-                if let overview = item.media.description, !overview.isEmpty {
-                    Text(overview).font(.footnote).foregroundStyle(.white.opacity(0.86)).lineLimit(2)
+        return VStack(alignment: .leading, spacing: 8) {
+            Text(item.media.title).font(.largeTitle.bold()).lineLimit(3).accessibilityAddTraits(.isHeader)
+            HStack(spacing: 8) {
+                if let year = item.media.year, !year.isEmpty { Text(year) }
+                if let rating = item.media.rating, rating > 0 {
+                    Label(rating.formatted(.number.precision(.fractionLength(1))), systemImage: "star.fill")
+                        .foregroundStyle(.yellow)
                 }
-                HStack(spacing: 8) {
-                    if item.media.kind == "movie" {
-                        Button { play(item.playback(), false) } label: {
-                            Label("Play", systemImage: "play.fill").frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent).foregroundStyle(accentForeground)
+            }.font(.caption.weight(.semibold)).foregroundStyle(.white.opacity(0.88))
+            if let overview = item.media.description, !overview.isEmpty {
+                Text(overview).font(.footnote).foregroundStyle(.white.opacity(0.86)).lineLimit(2)
+            }
+            Button {
+                let pool = RecommendationKind.allCases.flatMap { picks(for: $0, limit: 10) }
+                if let pick = pool.randomElement() { surprise = CatalogueTitle(snapshot: pick.media) }
+                else { surprise = titles.randomElement() }
+            } label: { Label("Pick for me", systemImage: "shuffle") }
+            .font(.subheadline.bold()).tint(.white)
+            HStack(spacing: 8) {
+                if item.media.kind == "movie" {
+                    Button { play(item.playback(), false) } label: {
+                        Label("Play", systemImage: "play.fill").frame(maxWidth: .infinity)
                     }
-                    NavigationLink {
-                        CatalogueDetail(item: item, history: history, play: play)
-                    } label: {
-                        Label(item.media.kind == "tv" ? "Episodes" : "Details", systemImage: "info.circle")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered).tint(.white)
-                    Button { history.toggleSaved(item.media) } label: {
-                        Image(systemName: saved ? "checkmark" : "plus")
-                    }
-                    .buttonStyle(.bordered).tint(.white)
-                    .accessibilityLabel(saved ? "Remove from My List" : "Add to My List")
-                }.controlSize(.regular).padding(.bottom, 16)
-            }.foregroundStyle(.white).padding(18)
+                    .buttonStyle(.borderedProminent).foregroundStyle(accentForeground)
+                }
+                NavigationLink {
+                    CatalogueDetail(item: item, history: history, play: play)
+                } label: {
+                    Label(item.media.kind == "tv" ? "Episodes" : "Details", systemImage: "info.circle")
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.bordered).tint(.white)
+                Button { history.toggleSaved(item.media) } label: {
+                    Image(systemName: saved ? "checkmark" : "plus")
+                }
+                .buttonStyle(.bordered).tint(.white)
+                .accessibilityLabel(saved ? "Remove from My List" : "Add to My List")
+            }.controlSize(.large)
+        }
+        .foregroundStyle(.white).padding(18)
+        .frame(maxWidth: .infinity, minHeight: 300, alignment: .bottomLeading)
+        .background {
+            CatalogueImage(item.media.backdrop ?? item.media.poster, cornerRadius: 0)
+                .overlay(LinearGradient(colors: [.clear, .black.opacity(0.42), .black.opacity(0.96)], startPoint: .top, endPoint: .bottom))
         }
         .clipShape(.rect(cornerRadius: 20))
+        .contextMenu { CatalogueTitleActions(item: item, history: history, play: play) }
         .padding(.horizontal)
     }
 
@@ -314,27 +647,14 @@ struct CataloguePage: View {
         }
     }
 
-    private func poster(_ item: CatalogueTitle, rank: Int? = nil) -> some View {
+    private func poster(_ item: CatalogueTitle, rank: Int? = nil, reason: String? = nil, recommendation: Bool = false) -> some View {
         NavigationLink {
-            CatalogueDetail(item: item, history: history, play: play)
+            CatalogueDetail(item: item, history: history, play: play).onAppear { if searchOnly { rememberSearch(query) } }
         } label: {
             VStack(alignment: .leading, spacing: 5) {
                 ZStack(alignment: .bottomLeading) {
-                    ZStack(alignment: .topTrailing) {
-                        CatalogueImage(item.media.poster, cornerRadius: 10).aspectRatio(2 / 3, contentMode: .fit)
-                        if let rating = item.media.rating, rating > 0 {
-                            HStack(spacing: 2) {
-                                Image(systemName: "star.fill").foregroundStyle(.yellow)
-                                Text(rating.formatted(.number.precision(.fractionLength(1))))
-                            }
-                            .font(.system(size: 10, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 5).padding(.vertical, 2)
-                            .background(.black.opacity(0.72), in: .rect(cornerRadius: 6))
-                            .padding(6)
-                        }
-                    }
-                    .padding(.leading, rank == nil ? 0 : 20)
+                    CatalogueImage(item.media.poster ?? item.media.backdrop, cornerRadius: 10).aspectRatio(2 / 3, contentMode: .fit)
+                        .padding(.leading, rank == nil ? 0 : 20)
                     if let rank {
                         Text("\(rank)")
                             .font(.system(size: 56, weight: .black, design: .rounded))
@@ -349,50 +669,120 @@ struct CataloguePage: View {
                     Text(year).font(.caption).foregroundStyle(.secondary)
                         .padding(.leading, rank == nil ? 0 : 20)
                 }
+                if let reason { Text(reason).font(.caption).foregroundStyle(.secondary).lineLimit(2) }
             }.frame(maxWidth: .infinity, alignment: .leading)
-        }.buttonStyle(CinemaPressStyle())
+        }
+        .buttonStyle(CinemaPressStyle())
+        .contextMenu {
+            CatalogueTitleActions(item: item, history: history, play: play)
+            if recommendation {
+                Button("Not interested", systemImage: "eye.slash") {
+                    history.setRecommendationHidden(item.media, hidden: true)
+                    recentlyHidden = item.media
+                }
+            }
+        }
     }
 
     private func rememberSearch(_ term: String) {
         let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.count >= 2 else { return }
+        guard !trimmed.isEmpty else { return }
         var updated = recentSearches.filter { $0.caseInsensitiveCompare(trimmed) != .orderedSame }
         updated.insert(trimmed, at: 0)
         recentSearches = Array(updated.prefix(8))
         UserDefaults.standard.set(recentSearches, forKey: "recent-searches")
     }
 
-    private func load(reset: Bool) async {
-        let request = Request(shelf: shelf, query: query, genre: genre, connected: connected)
+    private func load(reset: Bool, debounce: Bool = false) async {
+        let requested = request
+        guard requested.canFetch, requested.shelf != .recommended,
+              loadingRequest != requested || requestTask?.isCancelled == true else { return }
+        if !reset && (busy || loadedRequest != requested || !more) { return }
+        requestTask?.cancel()
         let ticket = UUID()
         loadID = ticket
         let index = reset ? 1 : page + 1
-        if reset && loadedRequest != request { titles = []; people = []; more = false; loadedRequest = nil }
+        if reset && loadedRequest != requested {
+            titles = []; people = []; more = false; loadedRequest = nil
+            if !searchOnly, requested.shelf == .trending, requested.query.isEmpty,
+               let data = UserDefaults.standard.data(forKey: "home-trending"),
+               let cached = try? JSONDecoder().decode([HistoryEntry.Playback.Media].self, from: data), !cached.isEmpty {
+                titles = cached.map { CatalogueTitle(snapshot: $0) }
+                loadedRequest = requested
+            }
+        }
         busy = true
+        loadingRequest = requested
         error = ""
-        defer { if loadID == ticket { busy = false } }
-        let trimmed = request.query.trimmingCharacters(in: .whitespacesAndNewlines)
+        failedRequest = nil
+        let task = Task {
+            if debounce { try await Task.sleep(for: .milliseconds(280)) }
+            return try await Catalogue.feed(shelf: requested.shelf, query: requested.query,
+                genre: requested.genre, page: index)
+        }
+        requestTask = task
+        defer {
+            if loadID == ticket {
+                busy = false
+                loadingRequest = nil
+                requestTask = nil
+            }
+        }
         do {
-            let result = try await Catalogue.feed(shelf: request.shelf, query: trimmed,
-                genre: request.genre, page: index, seed: seed)
-            guard !Task.isCancelled, loadID == ticket,
-                  request == Request(shelf: shelf, query: query, genre: genre, connected: connected) else { return }
+            let result = try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+            guard !Task.isCancelled, !task.isCancelled, loadID == ticket, requested == request else { return }
             var existing = Set(reset ? [] : titles.map(\.id))
             let incoming = result.titles.filter { existing.insert($0.id).inserted }
             if reset {
                 titles = incoming
+                if !searchOnly, requested.shelf == .trending, requested.query.isEmpty, !incoming.isEmpty,
+                   let data = try? JSONEncoder().encode(incoming.prefix(10).map { $0.media }) {
+                    UserDefaults.standard.set(data, forKey: "home-trending")
+                }
                 people = result.people
-                if !trimmed.isEmpty { rememberSearch(trimmed) }
             } else {
                 titles.append(contentsOf: incoming)
+                var knownPeople = Set(people.map(\.id))
+                people.append(contentsOf: result.people.filter { knownPeople.insert($0.id).inserted })
             }
             page = index
             more = result.more
-            loadedRequest = request
+            loadedRequest = requested
         } catch {
-            if !Task.isCancelled, loadID == ticket,
-               request == Request(shelf: shelf, query: query, genre: genre, connected: connected) { self.error = error.localizedDescription }
+            if !Task.isCancelled, !task.isCancelled, loadID == ticket, requested == request {
+                self.error = error.localizedDescription
+                failedRequest = requested
+                retryFirstPage = reset
+            }
         }
+    }
+}
+
+@MainActor
+struct CatalogueTitleActions: View {
+    let item: CatalogueTitle
+    let history: HistoryStore
+    let play: (HistoryEntry.Playback, Bool) -> Void
+
+    var body: some View {
+        let progress = history.entries.first {
+            $0.playback.media.key == item.id && !history.isWatched($0.playback) && $0.time > 0 && $0.duration > $0.time
+        }
+        let playback = item.media.kind == "movie" ? item.playback() : progress?.playback
+        if let playback {
+            Button(progress == nil ? "Play" : "Resume", systemImage: "play.fill") { play(playback, false) }
+            Button("Watch Together", systemImage: "person.2") { play(playback, true) }
+        }
+        let saved = history.list.contains { $0.key == item.id }
+        Button(saved ? "Remove from My List" : "Add to My List", systemImage: saved ? "bookmark.slash" : "bookmark") {
+            history.toggleSaved(item.media)
+        }
+        let title = item.playback()
+        let complete = history.isWatched(title)
+        let action = item.media.kind == "tv" ? (complete ? "Mark series unwatched" : "Mark series watched")
+            : (complete ? "Mark unwatched" : "Mark watched")
+        Button(action, systemImage: complete ? "circle" : "checkmark.circle") { history.setWatched(title, complete: !complete) }
+        Button("Copy title", systemImage: "doc.on.doc") { UIPasteboard.general.string = item.media.title }
     }
 }
 
@@ -409,6 +799,9 @@ struct CatalogueDetail: View {
     @State private var error = ""
     @State private var episodeError = ""
     @State private var loadedSeason: Int?
+    @State private var detailRetry = 0
+    @State private var episodeRetry = 0
+    private struct EpisodeRequest: Equatable { let season: Int?; let retry: Int }
 
     private var title: CatalogueTitle { details ?? item }
     private var resumeEpisode: HistoryEntry.Playback? {
@@ -446,7 +839,11 @@ struct CatalogueDetail: View {
                         Button { history.toggleSaved(title.media) } label: {
                             Label(saved ? "In My List" : "My List", systemImage: saved ? "checkmark" : "plus")
                         }
-                        Menu { watched(title.playback()) } label: {
+                        RatingMenu(media: title.media)
+                        Menu {
+                            watched(title.playback())
+                            Button("Copy title", systemImage: "doc.on.doc") { UIPasteboard.general.string = title.media.title }
+                        } label: {
                             Label("More", systemImage: "ellipsis.circle").labelStyle(.iconOnly)
                                 .accessibilityLabel("More actions")
                         }
@@ -483,7 +880,10 @@ struct CatalogueDetail: View {
                                     }.font(.caption.weight(.semibold))
                                 }
                             }
-                            if !episodeError.isEmpty { Text(episodeError).foregroundStyle(.orange) }
+                            if !episodeError.isEmpty {
+                                Text(episodeError).foregroundStyle(.secondary)
+                                Button("Retry episodes") { episodeRetry += 1 }
+                            }
                             if let season, loadedSeason == season {
                                 if episodes.isEmpty { Text("No episodes available.").foregroundStyle(.secondary) }
                                 ForEach(episodes) { episode in
@@ -538,9 +938,16 @@ struct CatalogueDetail: View {
                                                     }
                                                 }
                                             }.contentShape(Rectangle())
-                                        }.buttonStyle(CinemaPressStyle())
+                                        }
+                                        .buttonStyle(CinemaPressStyle())
+                                        .contextMenu {
+                                            Button(pct > 0 ? "Resume episode" : "Play episode", systemImage: "play.fill") { play(playback, false) }
+                                            Button("Watch Together", systemImage: "person.2") { play(playback, true) }
+                                            watched(playback)
+                                            Button("Copy episode name", systemImage: "doc.on.doc") { UIPasteboard.general.string = episode.name }
+                                        }
                                         Menu {
-                                            Button("Watch Together") { play(playback, true) }
+                                            Button("Watch Together", systemImage: "person.2") { play(playback, true) }
                                             watched(playback)
                                         } label: {
                                             Image(systemName: "ellipsis").frame(width: 32, height: 40)
@@ -568,7 +975,11 @@ struct CatalogueDetail: View {
                                                 Text(person.name).font(.caption.weight(.semibold)).multilineTextAlignment(.center).lineLimit(2)
                                                 if let role = person.role { Text(role).font(.caption2).foregroundStyle(.secondary).lineLimit(1) }
                                             }.frame(width: 82)
-                                        }.buttonStyle(.plain)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .contextMenu {
+                                            Button("Copy name", systemImage: "doc.on.doc") { UIPasteboard.general.string = person.name }
+                                        }
                                     }
                                 }
                             }
@@ -589,7 +1000,9 @@ struct CatalogueDetail: View {
                                                     Text(year).font(.caption2).foregroundStyle(.secondary)
                                                 }
                                             }.frame(width: 110, alignment: .leading)
-                                        }.buttonStyle(CinemaPressStyle())
+                                        }
+                                        .buttonStyle(CinemaPressStyle())
+                                        .contextMenu { CatalogueTitleActions(item: part, history: history, play: play) }
                                     }
                                 }
                             }
@@ -607,34 +1020,45 @@ struct CatalogueDetail: View {
                                                     .frame(width: 110, height: 162)
                                                 Text(other.media.title).font(.caption.weight(.semibold)).lineLimit(2)
                                             }.frame(width: 110, alignment: .leading)
-                                        }.buttonStyle(.plain)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .contextMenu { CatalogueTitleActions(item: other, history: history, play: play) }
                                     }
                                 }
                             }
                         } header: { Text("More Like This").font(.title3.bold()) }
                     }
 
-                    if !error.isEmpty { Text(error).foregroundStyle(.orange) }
+                    if !error.isEmpty {
+                        Text(error).foregroundStyle(.secondary)
+                        Button("Retry title details") { detailRetry += 1 }
+                    }
                 }.padding(.horizontal).padding(.bottom, 24)
             }
         }
         .background(ProfileTheme.color(history.themes.active.background))
         .navigationBarTitleDisplayMode(.inline)
-        .task {
+        .task(id: detailRetry) {
             guard details == nil else { return }
+            guard TorBox.key(account: Catalogue.account) != nil else {
+                details = item
+                return
+            }
+            error = ""
             do {
                 let full = try await Catalogue.details(item)
                 guard !Task.isCancelled else { return }
                 details = full
-                season = full.seasons.first { $0 > 0 } ?? full.seasons.first
+                if let resumed = resumeEpisode?.episode?.season, full.seasons.contains(resumed) { season = resumed }
+                else { season = full.seasons.first { $0 > 0 } ?? full.seasons.first }
                 if let cid = full.collectionID, let loaded = try? await Catalogue.collection(id: cid), !Task.isCancelled {
                     franchise = loaded
                 }
             } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
         }
-        .task(id: season) {
-            guard let season, loadedSeason != season else { return }
+        .task(id: EpisodeRequest(season: season, retry: episodeRetry)) {
             episodeError = ""
+            guard let season, loadedSeason != season else { return }
             do {
                 let loaded = try await Catalogue.episodes(title, season: season)
                 if !Task.isCancelled, self.season == season { episodes = loaded; loadedSeason = season }
@@ -649,11 +1073,7 @@ struct CatalogueDetail: View {
             LinearGradient(colors: [.clear, .black.opacity(0.45), bg], startPoint: .top, endPoint: .bottom)
             VStack(alignment: .leading, spacing: 6) {
                 StudioLogoView(address: title.logo, fallback: title.media.title, maxHeight: 82)
-                let runtimeText = title.media.runtime.map { mins -> String in
-                    let m = Int(mins)
-                    return m >= 60 ? "\(m / 60)h \(m % 60)m" : "\(m)m"
-                }
-                Text([title.media.year, runtimeText, title.media.genres?.prefix(3).joined(separator: " · ")]
+                Text([title.media.year, title.media.runtimeLabel, title.media.genres?.prefix(3).joined(separator: " · ")]
                     .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.subheadline).foregroundStyle(.secondary)
                 if let rating = title.media.rating, rating > 0 {
@@ -731,7 +1151,9 @@ private struct ActorCredits: View {
                                                 CatalogueImage(item.media.poster, cornerRadius: 9).frame(width: 108, height: 160)
                                                 Text(item.media.title).font(.caption.weight(.semibold)).lineLimit(1)
                                             }.frame(width: 108, alignment: .leading)
-                                        }.buttonStyle(CinemaPressStyle())
+                                        }
+                                        .buttonStyle(CinemaPressStyle())
+                                        .contextMenu { CatalogueTitleActions(item: item, history: history, play: play) }
                                     }
                                 }
                             }
@@ -756,6 +1178,7 @@ private struct ActorCredits: View {
                                             }
                                         }.frame(maxWidth: .infinity, alignment: .leading)
                                     }.buttonStyle(CinemaPressStyle())
+                                    .contextMenu { CatalogueTitleActions(item: item, history: history, play: play) }
                                 }
                             }
                         }

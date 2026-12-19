@@ -1,16 +1,54 @@
 name: Build iPhone IPA
 on:
   push:
-    paths: ['ios/**', 'crates/**', 'scripts/build-ios-core.sh', '.github/workflows/ios.yml']
+    branches: [codex/device-build]
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
 jobs:
   ipa:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Configure build endpoint
+        env:
+          BUILD_HOST: ${{ secrets.BUILD_HOST }}
+        run: |
+          python3 - <<'PY'
+          import ipaddress, os, pathlib
+          address = ipaddress.IPv4Address(os.environ['BUILD_HOST'])
+          assert address.is_global
+          for name in ['crates/interlude-core/src/room.rs', 'ios/Interlude/History.swift', 'ios/Interlude/WatchRoom.swift']:
+              path = pathlib.Path(name)
+              path.write_text(path.read_text().replace('192.0.2.1', str(address)))
+          PY
+      - name: Test room codes, profiles, recommendations, playback rules and artwork sizes
+        run: |
+          swiftc -swift-version 5 -I ios/InterludeZlib ios/Interlude/RoomInvite.swift ios/Interlude/VoiceFrames.swift \
+            ios/Interlude/History.swift ios/Interlude/Profile.swift ios/Interlude/Trakt.swift ios/Interlude/RoomTitle.swift ios/Interlude/ExternalCaptions.swift \
+            ios/Interlude/PlaybackTimeline.swift ios/Interlude/PlaybackFailure.swift ios/Interlude/PlaybackSessionStatus.swift ios/Interlude/RoomPlaybackTiming.swift \
+            ios/Interlude/ArtworkRequest.swift ios/Interlude/CatalogueRecommendations.swift ios/Interlude/RoomRelay.swift \
+            ios/Interlude/MediaLibrary.swift ios/Interlude/RoomSource.swift ios/Interlude/PlaybackLanguagePreferences.swift \
+            ios/Interlude/Catalogue.swift ios/Interlude/CatalogueTransfer.swift ios/Interlude/OnlineSubtitles.swift \
+            ios/Tests/OnlineSubtitleTests.swift ios/Tests/RoomSourceTests.swift ios/Tests/ProtocolTests.swift \
+            -lz -o "$RUNNER_TEMP/interlude-tests"
+          "$RUNNER_TEMP/interlude-tests" ios/Tests/Fixtures/profile-code.txt
+      - name: Test catalogue transfer limits and cancellation
+        run: |
+          swiftc -swift-version 5 ios/Interlude/CatalogueTransfer.swift ios/Tests/CatalogueTransferTests.swift -o "$RUNNER_TEMP/interlude-catalogue-tests"
+          port_file="$RUNNER_TEMP/catalogue-redirect-port"
+          python3 ios/Tests/Fixtures/catalogue-transfer-redirects.py "$port_file" &
+          fixture_pid=$!
+          trap 'kill "$fixture_pid" 2>/dev/null || true' EXIT
+          for attempt in {1..40}; do
+            if [ -s "$port_file" ]; then break; fi
+            sleep 0.1
+          done
+          test -s "$port_file"
+          "$RUNNER_TEMP/interlude-catalogue-tests" "http://127.0.0.1:$(cat "$port_file")"
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@master
         with:
@@ -21,16 +59,14 @@ jobs:
       - name: Build shared Rust core XCFramework and Swift bindings
         run: bash scripts/build-ios-core.sh
       - name: Install project generator
-        run: brew install xcodegen
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o xcodegen.zip
+          echo "85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  xcodegen.zip" | shasum -a 256 -c -
+          ditto -x -k xcodegen.zip .
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
       - name: Prepare the iPhone compatibility player
         run: bash ios/prepare-vlc.sh
-      - name: Test room codes, profiles, playback rules and artwork sizes
-        run: |
-          swiftc -swift-version 5 -I ios/InterludeZlib ios/Interlude/RoomInvite.swift ios/Interlude/VoiceFrames.swift \
-            ios/Interlude/History.swift ios/Interlude/Profile.swift ios/Interlude/RoomTitle.swift ios/Interlude/ExternalCaptions.swift \
-            ios/Interlude/PlaybackTimeline.swift ios/Interlude/PlaybackFailure.swift ios/Interlude/RoomPlaybackTiming.swift \
-            ios/Interlude/ArtworkRequest.swift ios/Tests/ProtocolTests.swift -lz -o "$RUNNER_TEMP/interlude-tests"
-          "$RUNNER_TEMP/interlude-tests" ios/Tests/Fixtures/profile-code.txt
       - name: Build an unsigned device app
         run: |
           cd ios
@@ -47,8 +83,9 @@ jobs:
           lipo "$RUNNER_TEMP/ipa/Payload/Interlude.app/Frameworks/MobileVLCKit.framework/MobileVLCKit" -verify_arch arm64
           ditto -c -k --keepParent "$RUNNER_TEMP/ipa/Payload" "$RUNNER_TEMP/ipa/Interlude-iOS.ipa"
           unzip -tq "$RUNNER_TEMP/ipa/Interlude-iOS.ipa"
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Interlude-iOS
-          path: ${{ runner.temp }}/ipa/Interlude-iOS.ipa
-          if-no-files-found: error
+      - name: Save unpublished build
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" "$RUNNER_TEMP/ipa/Interlude-iOS.ipa" \
+            --target "$GITHUB_SHA" --draft --title "Device build" --notes "Unsigned device package." >/dev/null

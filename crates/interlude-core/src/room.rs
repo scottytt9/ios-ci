@@ -61,7 +61,9 @@ pub fn encode_direct_invite(invite: &DirectRoomInvite) -> Result<String, CoreErr
 pub fn decode_direct_invite(input: &str, now_ms: i64) -> Result<DirectRoomInvite, CoreError> {
     let code = input.trim();
     let Some(payload) = code.strip_prefix(DIRECT_INVITE_PREFIX) else {
-        return Err(CoreError::InvalidInput("Paste a full Interlude code.".into()));
+        return Err(CoreError::InvalidInput(
+            "Paste a full Interlude code.".into(),
+        ));
     };
     if code.len() > MAX_DIRECT_CODE_LEN {
         return Err(CoreError::TooLarge("Paste a full Interlude code.".into()));
@@ -159,15 +161,47 @@ fn random_hex(num_bytes: usize) -> Result<String, CoreError> {
 
 pub fn is_relay_invite(value: &str) -> bool {
     let trimmed = value.trim();
-    trimmed.starts_with("INTERLUDE-R1:") || trimmed.starts_with("INTERLUDE-R2:")
+    short_invite(trimmed) || ["INTERLUDE-R1:", "INTERLUDE-R2:", "INTERLUDE-R3:"]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
+const LONDON: &str = "192.0.2.1";
+
+const ROOM_ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+fn short_invite(value: &str) -> bool {
+    value.len() == 4 && value.bytes().all(|c| ROOM_ALPHABET.contains(&c.to_ascii_uppercase()))
 }
 
 pub fn join_relay_invite(value: &str) -> Result<RelaySession, CoreError> {
     let trimmed = value.trim();
+    if short_invite(trimmed) {
+        return Ok(RelaySession {
+            url: format!("wss://{LONDON}/join/{}", trimmed.to_ascii_uppercase()),
+            code: String::new(),
+            voice_key: None,
+        });
+    }
+    if let Some(compact) = trimmed.strip_prefix("INTERLUDE-R3:") {
+        let (address, payload) = compact.split_once(':').ok_or_else(invalid_relay_invite)?;
+        let host = format!("{address}.workers.dev");
+        if !workers_domain_regex().is_match(&host) || !matches!(payload.len(), 43 | 86) {
+            return Err(invalid_relay_invite());
+        }
+        let bytes = URL_SAFE_NO_PAD
+            .decode(payload)
+            .map_err(|_| invalid_relay_invite())?;
+        if !matches!(bytes.len(), 32 | 64) {
+            return Err(invalid_relay_invite());
+        }
+        let room = hex_encode(&bytes[..16]);
+        let key = hex_encode(&bytes[16..32]);
+        let voice_key = (bytes.len() == 64).then(|| hex_encode(&bytes[32..]));
+        return Ok(relay_guest_session(&host, &room, &key, voice_key));
+    }
     let Some(caps) = relay_invite_regex().captures(trimmed) else {
-        return Err(CoreError::InvalidInput(
-            "Enter a valid Interlude relay invite.".into(),
-        ));
+        return Err(invalid_relay_invite());
     };
     let version = &caps[1];
     let host = &caps[2];
@@ -175,16 +209,43 @@ pub fn join_relay_invite(value: &str) -> Result<RelaySession, CoreError> {
     let key = &caps[4];
     let voice_key = caps.get(5).map(|m| m.as_str().to_owned());
     if (version == "2") != voice_key.is_some() {
-        return Err(CoreError::InvalidInput(
-            "Enter a valid Interlude relay invite.".into(),
-        ));
+        return Err(invalid_relay_invite());
     }
+    Ok(relay_guest_session(host, room, key, voice_key))
+}
+
+fn invalid_relay_invite() -> CoreError {
+    CoreError::InvalidInput("Enter a valid Interlude relay invite.".into())
+}
+
+fn relay_guest_session(
+    host: &str,
+    room: &str,
+    key: &str,
+    voice_key: Option<String>,
+) -> RelaySession {
     let suffix = if voice_key.is_some() { "&voice=1" } else { "" };
-    Ok(RelaySession {
+    RelaySession {
         url: format!("wss://{host}/rooms/{room}?role=guest&key={key}{suffix}"),
         code: String::new(),
         voice_key,
-    })
+    }
+}
+
+fn compact_relay_invite(
+    host: &str,
+    room: &[u8],
+    guest: &[u8; 16],
+    voice: Option<&[u8; 32]>,
+) -> String {
+    let address = host.strip_suffix(".workers.dev").unwrap_or(host);
+    let mut bytes = Vec::with_capacity(if voice.is_some() { 64 } else { 32 });
+    bytes.extend_from_slice(room);
+    bytes.extend_from_slice(guest);
+    if let Some(voice) = voice {
+        bytes.extend_from_slice(voice);
+    }
+    format!("INTERLUDE-R3:{address}:{}", URL_SAFE_NO_PAD.encode(bytes))
 }
 
 pub fn host_relay_room(address: &str, hosting_key: &str) -> Result<RelaySession, CoreError> {
@@ -195,21 +256,41 @@ pub fn host_relay_room(address: &str, hosting_key: &str) -> Result<RelaySession,
     if let Some(stripped) = host.strip_suffix('/') {
         host = stripped.to_owned();
     }
-    if !workers_domain_regex().is_match(&host) {
+    if host != LONDON && !workers_domain_regex().is_match(&host) {
         return Err(CoreError::InvalidInput(
             "Enter your relay’s workers.dev address.".into(),
         ));
     }
     let secret = random_hex(16)?;
-    let guest = random_hex(16)?;
+    let mut guest = [0u8; 16];
+    getrandom::fill(&mut guest)
+        .map_err(|_| CoreError::InvalidInput("Couldn't generate secure random bytes.".into()))?;
     let digest = Sha256::digest(secret.as_bytes());
-    let room = hex_encode(&digest[..16]);
-    let base_url = format!("wss://{host}/rooms/{room}?role=host&key={secret}&invite={guest}");
+    let room_bytes = &digest[..16];
+    let room = hex_encode(room_bytes);
+    let guest_key = hex_encode(&guest);
+    let base_url = format!("wss://{host}/rooms/{room}?role=host&key={secret}&invite={guest_key}");
     let key_value = hosting_key.trim().to_ascii_lowercase();
+    if host == LONDON {
+        if !hex64_regex().is_match(&key_value) {
+            return Err(CoreError::InvalidInput("Connect your private sync code to host online.".into()));
+        }
+        let mut mac = Hmac::<Sha256>::new_from_slice(&Sha256::digest(key_value.as_bytes())).unwrap();
+        mac.update(format!("interlude-room:{room}").as_bytes());
+        let proof = hex_encode(&mac.finalize().into_bytes());
+        return Ok(RelaySession {
+            url: format!("{base_url}&proof={proof}"),
+            code: [19, 14, 9, 4].iter().map(|shift| {
+                let bits = u32::from_be_bytes([0, digest[0], digest[1], digest[2]]);
+                ROOM_ALPHABET[((bits >> shift) & 31) as usize] as char
+            }).collect(),
+            voice_key: None,
+        });
+    }
     if key_value.is_empty() {
         return Ok(RelaySession {
             url: base_url,
-            code: format!("INTERLUDE-R1:{host}:{room}:{guest}"),
+            code: compact_relay_invite(&host, room_bytes, &guest, None),
             voice_key: None,
         });
     }
@@ -223,11 +304,13 @@ pub fn host_relay_room(address: &str, hosting_key: &str) -> Result<RelaySession,
         .map_err(|_| CoreError::InvalidInput("Enter the 64-character voice hosting key.".into()))?;
     mac.update(format!("interlude-voice:{room}").as_bytes());
     let proof = hex_encode(&mac.finalize().into_bytes());
-    let voice_key = random_hex(32)?;
+    let mut voice_key = [0u8; 32];
+    getrandom::fill(&mut voice_key)
+        .map_err(|_| CoreError::InvalidInput("Couldn't generate secure random bytes.".into()))?;
     Ok(RelaySession {
         url: format!("{base_url}&voice=1&proof={proof}"),
-        code: format!("INTERLUDE-R2:{host}:{room}:{guest}:{voice_key}"),
-        voice_key: Some(voice_key),
+        code: compact_relay_invite(&host, room_bytes, &guest, Some(&voice_key)),
+        voice_key: Some(hex_encode(&voice_key)),
     })
 }
 
@@ -263,7 +346,9 @@ fn sample_regex() -> &'static Regex {
 
 fn movie_suffix_regex() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(?:[0-9]{3,4}p|4k|uhd|bluray|web dl|web rip)(?: .*)?$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:[0-9]{3,4}p|4k|uhd|bluray|web dl|web rip)(?: .*)?$").unwrap()
+    })
 }
 
 fn normalize_words(value: &str) -> String {
@@ -326,9 +411,8 @@ pub fn room_title_matches_video(title: &RoomTitle, filename: &str, release: &str
         return false;
     }
     if let (Some(season), Some(episode)) = (title.season, title.episode) {
-        let pattern = format!(
-            r"(?:^| )(?:s0*{season} *e0*{episode}|0*{season}x0*{episode})(?: |$)"
-        );
+        let pattern =
+            format!(r"(?:^| )(?:s0*{season} *e0*{episode}|0*{season}x0*{episode})(?: |$)");
         let Ok(ep_re) = Regex::new(&pattern) else {
             return false;
         };
@@ -518,23 +602,57 @@ mod tests {
     }
 
     #[test]
+    fn private_room_round_trip() {
+        assert!(host_relay_room(LONDON, "").is_err());
+        let host = host_relay_room(LONDON, &"a".repeat(64)).unwrap();
+        assert!(host.url.contains("&proof="));
+        assert!(short_invite(&host.code));
+        assert!(is_relay_invite(&host.code.to_lowercase()));
+        let guest = join_relay_invite(&host.code).unwrap();
+        assert!(guest.url == format!("wss://192.0.2.1/join/{}", host.code));
+        assert!(!guest.url.contains("proof="));
+    }
+
+    #[test]
     fn relay_host_and_join_round_trip() {
         let r1 = host_relay_room("https://my-room.my-acct.workers.dev/", "").unwrap();
-        assert!(r1.code.starts_with("INTERLUDE-R1:my-room.my-acct.workers.dev:"));
+        assert!(r1.code.starts_with("INTERLUDE-R3:my-room.my-acct:"));
+        assert_eq!(r1.code.len(), 72);
         assert!(is_relay_invite(&r1.code));
         assert_eq!(r1.voice_key, None);
         let joined = join_relay_invite(&r1.code).unwrap();
-        assert!(joined.url.starts_with("wss://my-room.my-acct.workers.dev/rooms/"));
+        assert!(joined
+            .url
+            .starts_with("wss://my-room.my-acct.workers.dev/rooms/"));
         assert!(joined.url.contains("role=guest"));
         assert_eq!(joined.voice_key, None);
 
         let key = "0123456789abcdef".repeat(4);
         let r2 = host_relay_room("my-room.my-acct.workers.dev", &key).unwrap();
-        assert!(r2.code.starts_with("INTERLUDE-R2:"));
+        assert_eq!(r2.code.len(), 115);
         assert!(r2.url.contains("&voice=1&proof="));
         let joined2 = join_relay_invite(&r2.code).unwrap();
         assert_eq!(joined2.voice_key, r2.voice_key);
         assert!(joined2.url.ends_with("&voice=1"));
+
+        let room = [4; 16];
+        let invite = [27; 16];
+        let voice = [83; 32];
+        let compact =
+            compact_relay_invite("room.account.workers.dev", &room, &invite, Some(&voice));
+        let legacy = format!(
+            "INTERLUDE-R2:room.account.workers.dev:{}:{}:{}",
+            hex_encode(&room),
+            hex_encode(&invite),
+            hex_encode(&voice)
+        );
+        assert_eq!(
+            join_relay_invite(&compact).unwrap(),
+            join_relay_invite(&legacy).unwrap()
+        );
+        assert!(compact.len() + 50 < legacy.len());
+        assert!(join_relay_invite(&format!("{compact}=")).is_err());
+        assert!(join_relay_invite(&compact.replace("room.account", "room/account")).is_err());
     }
 
     #[test]
@@ -565,7 +683,8 @@ mod tests {
 
     #[test]
     fn room_title_matching() {
-        let title = validate_room_title("tv", 1396, "Breaking Bad", "2008", Some(2), Some(3)).unwrap();
+        let title =
+            validate_room_title("tv", 1396, "Breaking Bad", "2008", Some(2), Some(3)).unwrap();
         assert!(room_title_matches_video(
             &title,
             "Breaking.Bad.S02E03.1080p.mkv",
@@ -576,6 +695,8 @@ mod tests {
             "Breaking.Bad.S02E04.1080p.mkv",
             "Breaking Bad"
         ));
-        assert!(validate_room_title("tv", 1396, "Breaking Bad", "2008", Some(2), Some(0)).is_none());
+        assert!(
+            validate_room_title("tv", 1396, "Breaking Bad", "2008", Some(2), Some(0)).is_none()
+        );
     }
 }

@@ -233,6 +233,22 @@ impl InterludeClient {
         .await
     }
 
+    pub async fn tmdb_title_recommendations(
+        &self,
+        secret: &str,
+        kind: &str,
+        id: u32,
+    ) -> Result<Value, String> {
+        let route = format!("{}/recommendations", media_route(kind, id)?);
+        self.tmdb_get(
+            secret,
+            &route,
+            &[("language", "en-GB"), ("page", "1")],
+            Some(Duration::from_secs(21600)),
+        )
+        .await
+    }
+
     pub async fn tmdb_collection(&self, secret: &str, id: u32) -> Result<Value, String> {
         if id == 0 {
             return Err("Unknown collection.".into());

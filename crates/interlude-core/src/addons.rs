@@ -366,6 +366,11 @@ impl InterludeClient {
     }
 
     pub async fn download_subtitle(&self, raw_url: &str) -> Result<String, String> {
+        let bytes = self.download_subtitle_bytes(raw_url).await?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    pub async fn download_subtitle_bytes(&self, raw_url: &str) -> Result<Vec<u8>, String> {
         const LIMIT: usize = 4 * 1024 * 1024;
         let mut current = allowed_subtitle_url(raw_url)
             .ok_or_else(|| "Unsupported subtitle URL.".to_owned())?;
@@ -404,7 +409,7 @@ impl InterludeClient {
                 }
                 bytes.extend_from_slice(&chunk);
             }
-            return Ok(String::from_utf8_lossy(&bytes).into_owned());
+            return Ok(bytes);
         }
         Err("Too many subtitle redirects.".into())
     }

@@ -1,6 +1,13 @@
 import Foundation
 
 struct ExternalCaptions {
+    private static let fileLimit = 8 * 1024 * 1024
+    private static let windows1252: [UInt16] = [
+        0x20AC, 0x0081, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021,
+        0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x008D, 0x017D, 0x008F,
+        0x0090, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014,
+        0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x009D, 0x017E, 0x0178,
+    ]
     struct Cue { let start: Double; let end: Double; let text: String }
     let name: String
     private let cues: [Cue]
@@ -8,13 +15,16 @@ struct ExternalCaptions {
 
     init(name: String, text: String) throws {
         self.name = name
-        let normalized = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let normalized = text.drop(while: { $0 == "\u{FEFF}" })
+            .replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
         let blank = normalized.replacingOccurrences(of: "\n[ \t]+\n", with: "\n\n", options: .regularExpression)
         var found: [Cue] = []
         for block in blank.components(separatedBy: "\n\n") {
             let lines = block.components(separatedBy: "\n")
-            guard let index = lines.firstIndex(where: { $0.contains("-->") }),
-                  !lines[0].hasPrefix("NOTE"), lines[0] != "STYLE", lines[0] != "REGION" else { continue }
+            guard let header = lines.first(where: { !$0.isEmpty }),
+                  header != "NOTE", !header.hasPrefix("NOTE "), !header.hasPrefix("NOTE\t"),
+                  header != "STYLE", header != "REGION",
+                  let index = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
             let timing = lines[index].components(separatedBy: "-->")
             guard timing.count == 2, let start = Self.timestamp(timing[0]),
                   let first = timing[1].split(whereSeparator: \.isWhitespace).first,
@@ -36,13 +46,43 @@ struct ExternalCaptions {
     static func importFile(_ url: URL) throws -> Self {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize, size <= 8 * 1024 * 1024 else { throw CaptionError.size }
-        let data = try Data(contentsOf: url)
-        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .utf16) else { throw CaptionError.format }
+        let file = try FileHandle(forReadingFrom: url)
+        defer { try? file.close() }
+        var data = Data()
+        while let chunk = try file.read(upToCount: min(65_536, fileLimit + 1 - data.count)), !chunk.isEmpty {
+            guard chunk.count <= fileLimit - data.count else { throw CaptionError.size }
+            data.append(chunk)
+        }
+        guard let text = decode(data) else { throw CaptionError.format }
         return try Self(name: url.lastPathComponent, text: text)
     }
 
-    func text(at time: Double) -> String {
+    static func decode(_ data: Data) -> String? {
+        if data.starts(with: [0xFE, 0xFF]) || data.starts(with: [0xFF, 0xFE]) {
+            return String(data: data, encoding: .utf16)
+        }
+        let prefix = data.prefix(128)
+        let zeroes = prefix.enumerated().compactMap { $0.element == 0 ? $0.offset : nil }
+        if !zeroes.isEmpty {
+            guard prefix.count >= 4, zeroes.count * 4 >= prefix.count else { return nil }
+            let even = zeroes.filter { $0.isMultiple(of: 2) }.count
+            let odd = zeroes.count - even
+            guard even >= 3 * odd || odd >= 3 * even else { return nil }
+            return String(data: data, encoding: odd > even ? .utf16LittleEndian : .utf16BigEndian)
+        }
+        if let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .windowsCP1252) { return text }
+        // Some Foundation builds omit single-byte encodings.
+        var decoded = String.UnicodeScalarView()
+        for byte in data {
+            let value = (0x80...0x9F).contains(byte) ? windows1252[Int(byte) - 0x80] : UInt16(byte)
+            if let scalar = UnicodeScalar(value) { decoded.append(scalar) }
+        }
+        return String(decoded)
+    }
+
+    func text(at position: Double, delay: Double = 0) -> String {
+        guard position.isFinite, delay.isFinite else { return "" }
+        let time = position - delay
         var lo = 0, hi = cues.count
         while lo < hi {
             let i = (lo + hi) / 2
@@ -69,7 +109,27 @@ struct ExternalCaptions {
     enum CaptionError: LocalizedError {
         case format, size
         var errorDescription: String? {
-            self == .size ? "Choose a subtitle file smaller than 8 MB." : "Choose an SRT or WebVTT subtitle file with readable cues."
+            self == .size ? "Choose a subtitle file up to 8 MB." : "Choose an SRT or WebVTT subtitle file with readable cues."
+        }
+    }
+}
+
+enum SubtitleTiming {
+    static let step = 0.25
+    static let range = -60.0...60.0
+
+    static func label(_ delay: Double) -> String {
+        guard delay != 0 else { return "Synced" }
+        let seconds = abs(delay).formatted(.number.precision(.fractionLength(0...2)))
+        return "\(seconds) s \(delay < 0 ? "earlier" : "later")"
+    }
+
+    struct Landing {
+        let target: Double
+        let waitUntil: Int64
+
+        func waiting(at position: Double, now: Int64) -> Bool {
+            !position.isFinite || (now < waitUntil && abs(position - target) > 0.2)
         }
     }
 }

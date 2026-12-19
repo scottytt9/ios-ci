@@ -24,13 +24,13 @@ struct ArtworkRequest: Hashable, Sendable {
     }
 
     static func allowed(_ address: String?) -> URL? {
-        guard let address else { return nil }
+        guard let address, let url = URL(string: address), url.scheme == "https", url.user == nil, url.password == nil,
+              url.port == nil || url.port == 443 else { return nil }
         #if canImport(interlude_ffiFFI)
         guard artworkIsAllowedUrl(address: address) else { return nil }
-        return URL(string: address)
+        return url
         #else
-        guard let url = URL(string: address), url.scheme == "https",
-              (url.host == "image.tmdb.org" && url.path.hasPrefix("/t/p/")) || url.host == "static.tvmaze.com" else { return nil }
+        guard (url.host == "image.tmdb.org" && url.path.hasPrefix("/t/p/")) || url.host == "static.tvmaze.com" else { return nil }
         return url
         #endif
     }

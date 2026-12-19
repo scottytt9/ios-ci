@@ -14,20 +14,27 @@ struct VideoPlayerView: View {
     let playNext: () -> Void
     let roomControls: Bool
     let voiceAvailable: Bool
+    let voiceJoined: Bool
     let microphoneOn: Bool
     let microphoneBusy: Bool
     let toggleMicrophone: () -> Void
     let openRoom: () -> Void
     let changeSource: () -> Void
+    let closeVideo: () -> Void
     let openEpisodes: (() -> Void)?
     let openInSight: (() -> Void)?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityVoiceOverEnabled) private var voiceOverEnabled
     @State private var awake = true
     @State private var locked = false
+    @State private var moreControls = false
+    @State private var speedChoices = false
     @State private var remainingClock = false
     @State private var promptHovered = false
     @State private var hideControls: Task<Void, Never>?
     @State private var scrub: Double?
+    @State private var scrubGeneration: Int?
+    @GestureState private var scrubbing = false
     @State private var scrubImage: CGImage?
     @State private var scrubPreviewTask: Task<Void, Never>?
     @State private var jump: Int = 0
@@ -39,9 +46,10 @@ struct VideoPlayerView: View {
     @State private var clearReaction: Task<Void, Never>?
     @State private var chatToast: WatchRoom.ChatToast?
     @State private var clearChatToast: Task<Void, Never>?
+    @State private var brightness: CGFloat = 0.5
 
-    private var chromeVisible: Bool { !locked && (awake || !playback.isPlaying || playback.finished || scrub != nil) }
-    private var bottomInset: CGFloat { chromeVisible ? 92 : 16 }
+    private var chromeVisible: Bool { !locked && (voiceOverEnabled || moreControls || speedChoices || awake || !playback.isPlaying || playback.finished || scrub != nil) }
+    private var bottomInset: CGFloat { chromeVisible ? (fullscreen ? 112 : 66) : 16 }
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -49,6 +57,7 @@ struct VideoPlayerView: View {
                          videoFill: playback.videoFill,
                          pictureInPicture: pictureInPicture,
                          locked: locked,
+                         fullscreen: fullscreen,
                          tap: toggleControls,
                          jump: jumpBy,
                          hover: wake,
@@ -61,27 +70,27 @@ struct VideoPlayerView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.black)
 
-            if !playback.captionText.isEmpty {
+            if playback.error.isEmpty, !playback.captionText.isEmpty {
                 VideoCaptionLayer(text: playback.captionText, style: playback.captionStyle)
-                    .padding(.bottom, chromeVisible ? 74 : 0)
+                    .padding(.bottom, chromeVisible ? (fullscreen ? 104 : 58) : 0)
                     .allowsHitTesting(false)
             }
 
             if !playback.error.isEmpty {
                 VStack(spacing: 8) {
                     Text(playback.error).font(.subheadline.weight(.semibold)).multilineTextAlignment(.center)
-                    HStack {
-                        Button(playback.retrying ? "Opening…" : "Retry") { Task { await playback.retry() } }
-                            .disabled(playback.retrying)
-                        Button("Change source", action: changeSource)
+                    ViewThatFits(in: .horizontal) {
+                        HStack { recoveryActions }
+                        VStack { recoveryActions }
                     }.buttonStyle(.bordered)
                 }
                 .padding(14).background(.black.opacity(0.86), in: .rect(cornerRadius: 12))
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center).padding(.horizontal, 20)
             }
 
-            if playback.opening && playback.error.isEmpty {
-                ProgressView().tint(.white).controlSize(.large).accessibilityLabel("Loading video")
+            if playback.opening && playback.error.isEmpty && !pictureInPicture.active && (!chromeVisible || playback.duration == 0) {
+                ProgressView(playback.duration == 0 ? "Opening video…" : "Buffering…")
+                    .tint(.white).controlSize(.large)
                     .frame(maxWidth: .infinity, maxHeight: .infinity).allowsHitTesting(false)
             }
 
@@ -104,7 +113,7 @@ struct VideoPlayerView: View {
                     .frame(maxHeight: .infinity, alignment: .top).padding(.top, 56).allowsHitTesting(false)
             }
 
-            if locked && awake && !pictureInPicture.active {
+            if locked && (awake || voiceOverEnabled) && !pictureInPicture.active {
                 Button {
                     locked = false
                     haptic(.light)
@@ -124,12 +133,17 @@ struct VideoPlayerView: View {
 
             if chromeVisible && !pictureInPicture.active {
                 Group {
+                    // Fullscreen dims the whole picture behind the controls instead of edge gradients.
+                    if fullscreen {
+                        Color.black.opacity(0.5).allowsHitTesting(false)
+                        brightnessSlider
+                    }
                     VStack(spacing: 0) {
                         topBar
                         Spacer(minLength: 0)
-                        transport
+                        if playback.error.isEmpty { transport }
                     }
-                    if playback.error.isEmpty && !playback.boosting && scrub == nil { primaryPlayback }
+                    if playback.error.isEmpty && !playback.boosting && scrub == nil && (!playback.opening || playback.duration > 0) { primaryPlayback }
                 }
                 .transition(.opacity)
             }
@@ -232,9 +246,47 @@ struct VideoPlayerView: View {
             }
         }
         .foregroundStyle(.white)
+        .confirmationDialog("Playback options", isPresented: $moreControls) {
+            // Inline, Episodes is a button under the video.
+            if fullscreen, let openEpisodes { Button("Episodes", action: openEpisodes) }
+            if let openInSight { Button("InSight", action: openInSight) }
+            if roomControls { Button("Watch Together", action: openRoom) }
+            if playback.opening && !playback.retrying { Button("Retry playback") { Task { await playback.retry() } } }
+            Button("Replay with captions") { showHud(playback.whatDidTheySay()) }
+            if playback.compatibility == nil && pictureInPicture.possible {
+                Button("Picture in Picture", action: pictureInPicture.start)
+            }
+            Button(playback.videoFill ? "Original fit" : "Fill screen") { playback.toggleVideoFill() }
+            if !fullscreen { Button("Lock controls") { locked = true; wake() } }
+            Button("Change source", action: changeSource)
+            Button("Playback settings", action: openSettings)
+            Button("Close video", role: .destructive, action: closeVideo)
+            Button("Cancel", role: .cancel) {}
+        }
+        .confirmationDialog("Playback speed", isPresented: $speedChoices) {
+            ForEach([Float(0.5), 0.75, 1, 1.25, 1.5, 1.75, 2], id: \.self) { value in
+                Button((value == 1 ? "Normal (1×)" : Self.speedText(value)) + (playback.speed == value ? " ✓" : "")) {
+                    playback.setSpeed(value)
+                    wake()
+                }
+            }
+            Button("Cancel", role: .cancel) {}
+        }
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: chromeVisible)
         .onAppear { if playback.isPlaying { wake() } }
         .onChange(of: playback.isPlaying) { _, playing in if playing { wake() } }
+        .onChange(of: playback.generation) {
+            scrub = nil
+            scrubImage = nil
+            scrubPreviewTask?.cancel()
+            wake()
+        }
+        .onChange(of: scrubbing) { _, dragging in
+            if !dragging {
+                scrub = nil
+                scrubGeneration = nil
+            }
+        }
         .onChange(of: hasPrompt) { _, shown in if !shown { promptHovered = false } }
         .task(id: playback.resumedFrom) {
             guard playback.resumedFrom != nil else { return }
@@ -277,50 +329,28 @@ struct VideoPlayerView: View {
         .onDisappear { hideControls?.cancel(); clearJump?.cancel(); clearHud?.cancel(); clearReaction?.cancel(); clearChatToast?.cancel(); scrubPreviewTask?.cancel(); playback.endBoost() }
     }
 
+    @ViewBuilder private var recoveryActions: some View {
+        Button(playback.retrying ? "Reconnecting…" : "Retry") { Task { await playback.retry() } }
+            .disabled(playback.retrying)
+        Button("Change source", action: changeSource)
+    }
+
     private var topBar: some View {
         HStack(spacing: 4) {
-            if let minimize {
-                chromeButton("chevron.down", "Minimize player", action: minimize)
-            }
-            VStack(alignment: .leading, spacing: 1) {
-                Text(playback.selection?.media.title ?? playback.title)
-                    .font(.subheadline.weight(.bold)).lineLimit(1)
-                if let ep = playback.selection?.label {
-                    Text(ep).font(.caption2).foregroundStyle(.white.opacity(0.8)).lineLimit(1)
+            // Inline, the sheet around the video already shows Minimize and the title.
+            if fullscreen {
+                if let minimize {
+                    chromeButton("chevron.backward", "Exit fullscreen", action: minimize)
+                }
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(playback.selection?.media.title ?? playback.title)
+                        .font(.subheadline.weight(.bold)).lineLimit(1)
+                    if let ep = playback.selection?.label {
+                        Text(ep).font(.caption2).foregroundStyle(.white.opacity(0.8)).lineLimit(1)
+                    }
                 }
             }
             Spacer(minLength: 4)
-            if roomControls, !playback.room.friend.isEmpty {
-                Button {
-                    wake()
-                    openRoom()
-                } label: {
-                    HStack(spacing: 5) {
-                        Circle().fill(.green).frame(width: 7, height: 7)
-                        Text(playback.room.friend).font(.caption.weight(.semibold)).lineLimit(1)
-                    }
-                    .padding(.horizontal, 9).padding(.vertical, 5)
-                    .background(.black.opacity(0.55), in: Capsule())
-                    .overlay(Capsule().stroke(.green.opacity(0.45), lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-            }
-            if let openInSight {
-                Button {
-                    wake()
-                    haptic(.light)
-                    openInSight()
-                } label: {
-                    Label("InSight", systemImage: "sparkles")
-                        .font(.caption.weight(.bold))
-                        .padding(.horizontal, 10).padding(.vertical, 5)
-                        .background(.ultraThinMaterial, in: Capsule())
-                        .background(Color.black.opacity(0.42), in: Capsule())
-                        .overlay(Capsule().stroke(.white.opacity(0.2), lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("InSight cast and scene info")
-            }
             if let sleep = playback.sleepRemainingLabel {
                 Button {
                     wake()
@@ -334,24 +364,24 @@ struct VideoPlayerView: View {
                 .buttonStyle(.plain)
                 .accessibilityLabel("Sleep timer \(sleep)")
             }
-            if let openEpisodes {
-                chromeButton("list.bullet.rectangle", "Episodes", action: openEpisodes)
-            }
-            AirPlayRouteButton().frame(width: 40, height: 40)
-            chromeButton(playback.videoFill ? "arrow.down.right.and.arrow.up.left" : "aspectratio",
-                         playback.videoFill ? "Original fit" : "Fill screen") {
-                playback.toggleVideoFill()
-                haptic(.light)
-                showHud(playback.videoFill ? "Zoomed to fill" : "Original fit")
-            }
-            chromeButton("lock.fill", "Lock controls") {
-                locked = true
-                haptic(.light)
-                wake()
+            if fullscreen {
+                // Fullscreen: route, picture in picture and lock; everything else is in the row under the seek bar.
+                AirPlayRouteButton().frame(width: 44, height: 44)
+                if playback.compatibility == nil && pictureInPicture.possible {
+                    chromeButton("pip.enter", "Picture in Picture", action: pictureInPicture.start)
+                }
+                chromeButton("lock.open", "Lock controls") {
+                    locked = true
+                    showHud("Controls locked")
+                }
+            } else {
+                // Inline, the actions sit up here so the seek bar keeps its width on small iPhones.
+                actionButtons
+                chromeButton("ellipsis", "Playback options") { moreControls = true }
             }
         }
-        .padding(.horizontal, 8).padding(.top, 6).padding(.bottom, 12)
-        .background(LinearGradient(colors: [.black.opacity(0.82), .clear], startPoint: .top, endPoint: .bottom))
+        .padding(.horizontal, fullscreen ? 16 : 8).padding(.top, fullscreen ? 8 : 4).padding(.bottom, 14)
+        .background(fullscreen ? nil : LinearGradient(colors: [.black.opacity(0.6), .clear], startPoint: .top, endPoint: .bottom))
     }
 
     private var hasPrompt: Bool {
@@ -411,6 +441,7 @@ struct VideoPlayerView: View {
             if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene {
                 scene.screen.brightness = clamped
             }
+            brightness = clamped
             showHud("Brightness \(Int((clamped * 100).rounded()))%")
         } else {
             playback.setVolume(Double(clamped))
@@ -432,20 +463,41 @@ struct VideoPlayerView: View {
     }
 
     private var primaryPlayback: some View {
-        HStack(spacing: 24) {
-            chromeButton("gobackward.10", "Back ten seconds") { jumpBy(-10) }
+        let big = fullscreen
+        return HStack(spacing: big ? 0 : 22) {
+            jumpButton("gobackward.10", "Back ten seconds", size: big ? 64 : 44) { jumpBy(-10) }
+            if big { Spacer(minLength: 40) }
             Button {
                 haptic(.light)
                 wake()
                 playback.action(playback.isPlaying && !playback.finished ? "pause" : "play")
             } label: {
                 Image(systemName: playback.finished ? "arrow.counterclockwise" : playback.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.system(size: 26, weight: .semibold)).frame(width: 64, height: 64)
-                    .background(.black.opacity(0.68), in: Circle())
+                    .font(.system(size: big ? 52 : 24, weight: big ? .regular : .semibold))
+                    .frame(width: big ? 84 : 58, height: big ? 84 : 58)
+                    .background(.black.opacity(big ? 0 : 0.55), in: Circle())
+                    .contentShape(Circle())
             }.buttonStyle(.plain).accessibilityLabel(playback.finished ? "Replay" : playback.isPlaying ? "Pause" : "Play")
-            chromeButton("goforward.10", "Forward ten seconds") { jumpBy(10) }
+            if big { Spacer(minLength: 40) }
+            jumpButton("goforward.10", "Forward ten seconds", size: big ? 64 : 44) { jumpBy(10) }
         }
+        .frame(maxWidth: big ? 620 : nil)
+        .padding(.horizontal, big ? 80 : 0)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+    }
+
+    private func jumpButton(_ icon: String, _ title: String, size: CGFloat, action: @escaping () -> Void) -> some View {
+        Button {
+            wake()
+            action()
+        } label: {
+            Image(systemName: icon).font(.system(size: size * (fullscreen ? 0.6 : 0.4), weight: fullscreen ? .regular : .semibold))
+                .frame(width: size, height: size)
+                .background(.black.opacity(fullscreen ? 0 : 0.4), in: Circle())
+                .contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
     }
 
     private var customScrubber: some View {
@@ -490,24 +542,27 @@ struct VideoPlayerView: View {
             .contentShape(Rectangle())
             .gesture(
                 DragGesture(minimumDistance: 0)
+                    .updating($scrubbing) { _, active, _ in active = true }
                     .onChanged { value in
                         guard playback.duration > 0 else { return }
+                        if scrubGeneration == nil { scrubGeneration = playback.generation }
+                        guard scrubGeneration == playback.generation else { return }
                         let fraction = max(0, min(1, value.location.x / width))
                         scrub = Double(fraction) * playback.duration
                         wake()
                     }
                     .onEnded { value in
-                        guard playback.duration > 0 else { scrub = nil; return }
+                        defer { scrub = nil; scrubGeneration = nil }
+                        guard playback.duration > 0, scrubGeneration == playback.generation else { return }
                         let fraction = max(0, min(1, value.location.x / width))
                         let target = Double(fraction) * playback.duration
                         playback.action("seek", time: target)
-                        scrub = nil
                         wake()
                     }
             )
         }
         .frame(height: 28)
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 10)
         .accessibilityRepresentation {
             Slider(value: Binding(get: { current }, set: { playback.action("seek", time: $0) }), in: 0...total) { Text("Position") }
         }
@@ -515,68 +570,145 @@ struct VideoPlayerView: View {
 
     private var transport: some View {
         VStack(spacing: 0) {
-            if roomControls {
-                HStack(spacing: 6) {
-                    ForEach(WatchRoom.reactionEmojis, id: \.self) { emoji in
-                        Button {
-                            haptic(.light)
-                            wake()
-                            playback.room.react(emoji)
-                        } label: {
-                            Text(emoji)
-                                .font(.subheadline)
-                                .padding(.horizontal, 9).padding(.vertical, 5)
-                                .background(.white.opacity(0.14), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Send \(emoji) reaction")
-                    }
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, 12).padding(.bottom, 4)
+            transportRow
+            if fullscreen { labelRow }
+        }
+        .padding(.horizontal, fullscreen ? 20 : 3)
+        .padding(.top, 18)
+        .padding(.bottom, fullscreen ? 6 : 2)
+        .background(fullscreen ? nil : LinearGradient(colors: [.clear, .black.opacity(0.84)], startPoint: .top, endPoint: .bottom))
+        .onHover { hovering in if hovering { wake() } }
+    }
+
+    private var transportRow: some View {
+        let pos = scrub ?? playback.time
+        // Fullscreen shows only time left, like most streaming apps; tap to switch to the total.
+        let remaining = fullscreen != remainingClock
+        return HStack(spacing: 0) {
+            if playback.opening && playback.duration > 0 {
+                ProgressView().tint(.white).controlSize(.small).padding(.leading, 8)
+                    .accessibilityLabel("Buffering video")
+            }
+            if !fullscreen {
+                Text(Self.timeText(pos))
+                    .font(.caption.weight(.semibold)).monospacedDigit().lineLimit(1)
+                    .padding(.leading, 10)
+                    .accessibilityHidden(true)
             }
             customScrubber
-            HStack(spacing: 0) {
-                Button {
-                    remainingClock.toggle()
+            Button {
+                remainingClock.toggle()
+                wake()
+            } label: {
+                Text(remaining && playback.duration > 0 ? (fullscreen ? "" : "-") + Self.timeText(max(0, playback.duration - pos)) : Self.timeText(playback.duration))
+                    .font(fullscreen ? .subheadline : .caption).monospacedDigit().lineLimit(1)
+                    .foregroundStyle(.white.opacity(0.8))
+                    .padding(.vertical, 12).padding(.trailing, 2)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(remaining ? "Show total time" : "Show remaining time")
+        }
+    }
+
+    /// Fullscreen: labelled actions under the seek bar.
+    private var labelRow: some View {
+        HStack(spacing: 18) {
+            if !playback.room.connected {
+                labelButton("gauge.with.dots.needle.33percent", "Speed (\(Self.speedText(playback.speed)))") {
+                    speedChoices = true
+                }
+            }
+            if let openEpisodes { labelButton("rectangle.stack", "Episodes", action: openEpisodes) }
+            labelButton("captions.bubble", "Audio & Subtitles", action: openSubtitles)
+                .foregroundStyle(playback.subtitlesEnabled ? Color.accentColor : Color.white)
+            if playback.nextEpisode != nil && (!playback.room.connected || playback.room.hosts) {
+                labelButton("forward.end", "Next Episode", action: playNext)
+            }
+            if roomControls && voiceAvailable && voiceJoined {
+                labelButton(microphoneOn ? "mic.fill" : "mic.slash", microphoneOn ? "Mute" : "Unmute", action: toggleMicrophone)
+                    .disabled(microphoneBusy)
+            }
+            labelButton("ellipsis.circle", "More") { moreControls = true }
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 44)
+    }
+
+    private func labelItem(_ icon: String, _ title: String) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: icon).font(.system(size: 17))
+            Text(title).font(.subheadline.weight(.semibold)).lineLimit(1).minimumScaleFactor(0.8)
+        }
+        .frame(minHeight: 44).contentShape(Rectangle())
+    }
+
+    private func labelButton(_ icon: String, _ title: String, action: @escaping () -> Void) -> some View {
+        Button {
+            wake()
+            action()
+        } label: { labelItem(icon, title) }
+        .buttonStyle(.plain)
+    }
+
+    private static func speedText(_ value: Float) -> String {
+        value == 1 ? "1×" : value.formatted() + "×"
+    }
+
+    /// Fullscreen brightness slider on the left edge; the left-side vertical swipe moves it too.
+    private var brightnessSlider: some View {
+        VStack(spacing: 10) {
+            Image(systemName: "sun.max").font(.system(size: 17, weight: .semibold))
+            GeometryReader { geo in
+                ZStack(alignment: .bottom) {
+                    Capsule().fill(.white.opacity(0.3)).frame(width: 4)
+                    Capsule().fill(.white).frame(width: 4, height: geo.size.height * brightness)
+                }
+                .frame(maxWidth: .infinity)
+                .contentShape(Rectangle())
+                .gesture(DragGesture(minimumDistance: 0).onChanged { value in
                     wake()
-                } label: {
-                    let pos = scrub ?? playback.time
-                    let left = remainingClock && playback.duration > 0 ? "-\(Self.timeText(max(0, playback.duration - pos)))" : Self.timeText(pos)
-                    Text("\(left) / \(Self.timeText(playback.duration))")
-                        .font(.system(.caption2, design: .monospaced)).monospacedDigit().lineLimit(1)
-                        .padding(.leading, 12).padding(.vertical, 8)
-                }.buttonStyle(.plain)
-                if let chapter = chapterAt(scrub ?? playback.time) {
-                    Text("· \(chapter.title)").font(.caption2).foregroundStyle(.white.opacity(0.75)).lineLimit(1).padding(.leading, 5)
-                }
-                Spacer(minLength: 4)
-                if roomControls {
-                    chromeButton("person.2.wave.2", "Watch Together", action: openRoom)
-                    if voiceAvailable {
-                        chromeButton(microphoneOn ? "mic.fill" : "mic.slash", microphoneOn ? "Mute microphone" : "Turn on microphone",
-                                     action: toggleMicrophone).disabled(microphoneBusy)
-                    }
-                }
-                chromeButton("text.bubble", "What did they say?") {
-                    haptic(.light)
-                    showHud(playback.whatDidTheySay())
-                }
-                chromeButton("captions.bubble", "Subtitles", action: openSubtitles)
-                    .foregroundStyle(playback.subtitlesEnabled ? Color.accentColor : Color.white)
-                chromeButton("gearshape", "Playback settings", action: openSettings)
-                if playback.compatibility == nil && pictureInPicture.possible {
-                    chromeButton("pip.enter", "Picture-in-picture", action: pictureInPicture.start)
-                }
-                chromeButton(fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
-                             fullscreen ? "Exit fullscreen" : "Fullscreen", action: toggleFullscreen)
+                    let level = 1 - value.location.y / max(1, geo.size.height)
+                    handleVerticalDrag(isLeft: true, value: level)
+                })
+            }
+            .frame(width: 44, height: 116)
+        }
+        .accessibilityElement()
+        .accessibilityLabel("Brightness")
+        .accessibilityValue("\(Int((brightness * 100).rounded())) percent")
+        .accessibilityAdjustableAction { direction in
+            handleVerticalDrag(isLeft: true, value: brightness + (direction == .increment ? 0.1 : -0.1))
+        }
+        .padding(.leading, 22)
+        .offset(y: -20)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
+        .onAppear {
+            brightness = (UIApplication.shared.connectedScenes.first as? UIWindowScene)?.screen.brightness ?? 0.5
+        }
+    }
+
+    /// Voice, subtitles and fullscreen: top-right inline, end of the bottom row in fullscreen.
+    @ViewBuilder private var actionButtons: some View {
+        if roomControls && voiceAvailable {
+            if voiceJoined {
+                chromeButton(microphoneOn ? "mic.fill" : "mic.slash", microphoneOn ? "Mute microphone" : "Turn on microphone",
+                             action: toggleMicrophone).disabled(microphoneBusy)
+            } else {
+                chromeButton("headphones", "Voice chat", action: openRoom)
             }
         }
-        .padding(.horizontal, 3)
-        .padding(.top, 4)
-        .padding(.bottom, 4)
-        .background(LinearGradient(colors: [.clear, .black.opacity(0.84)], startPoint: .top, endPoint: .bottom))
-        .onHover { hovering in if hovering { wake() } }
+        chromeButton("captions.bubble", "Subtitles", action: openSubtitles)
+            .foregroundStyle(playback.subtitlesEnabled ? Color.accentColor : Color.white)
+            .accessibilityValue(playback.subtitleSelectionLabel)
+            .contextMenu {
+                if playback.subtitlesEnabled || playback.findingSubtitles {
+                    Button("Turn subtitles off", systemImage: "captions.bubble", action: playback.turnSubtitlesOff)
+                }
+                Button("Subtitle settings", systemImage: "slider.horizontal.3", action: openSubtitles)
+            }
+        chromeButton(fullscreen ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right",
+                     fullscreen ? "Exit fullscreen" : "Fullscreen", action: toggleFullscreen)
     }
 
     private func chromeButton(_ icon: String, _ title: String, action: @escaping () -> Void) -> some View {
@@ -585,7 +717,7 @@ struct VideoPlayerView: View {
             action()
         } label: {
             Image(systemName: icon).font(.system(size: 16, weight: .semibold))
-                .frame(width: 42, height: 42).contentShape(Rectangle())
+                .frame(width: 44, height: 44).contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
@@ -644,44 +776,83 @@ private extension Color {
 final class VideoPictureInPicture: NSObject, ObservableObject, AVPictureInPictureControllerDelegate {
     @Published private(set) var possible = false
     @Published private(set) var active = false
-    var onRestore: (() -> Void)?
+    var onRestore: (() -> Bool)?
     private var controller: AVPictureInPictureController?
     private var availability: NSKeyValueObservation?
     private weak var layer: AVPlayerLayer?
+    private weak var pendingLayer: AVPlayerLayer?
+    private var starting = false
+    private var stopRequested = false
 
     func attach(to layer: AVPlayerLayer) {
         guard self.layer !== layer, AVPictureInPictureController.isPictureInPictureSupported() else { return }
+        // The expanded and fullscreen views each own a layer. Keep the one in use by the system.
+        if starting || active || controller?.isPictureInPictureActive == true {
+            pendingLayer = layer
+            return
+        }
         self.layer = layer
+        pendingLayer = nil
         availability = nil
+        possible = false
+        controller?.delegate = nil
         controller = AVPictureInPictureController(playerLayer: layer)
         controller?.delegate = self
         controller?.canStartPictureInPictureAutomaticallyFromInline = true
-        availability = controller?.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self, weak layer] _, change in
+        availability = controller?.observe(\.isPictureInPicturePossible, options: [.initial, .new]) { [weak self] observed, change in
             let possible = change.newValue ?? false
             Task { @MainActor in
-                if let self, self.layer === layer { self.possible = possible }
+                if let self, self.controller === observed { self.possible = possible }
             }
         }
     }
 
     func start() {
-        if controller?.isPictureInPicturePossible == true { controller?.startPictureInPicture() }
+        guard let controller, controller.isPictureInPicturePossible, !starting, !active else { return }
+        starting = true
+        stopRequested = false
+        controller.startPictureInPicture()
+    }
+
+    func stop() {
+        guard let controller, starting || active || controller.isPictureInPictureActive else { return }
+        stopRequested = true
+        if controller.isPictureInPictureActive { controller.stopPictureInPicture() }
+    }
+
+    private func finished(_ controller: AVPictureInPictureController) {
+        guard self.controller === controller else { return }
+        starting = false
+        stopRequested = false
+        active = false
+        if let pendingLayer { attach(to: pendingLayer) }
     }
 
     nonisolated func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
-        Task { @MainActor in active = true }
+        Task { @MainActor in
+            guard self.controller === controller else { return }
+            starting = true
+            active = true
+        }
+    }
+    nonisolated func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
+        Task { @MainActor in
+            guard self.controller === controller else { return }
+            starting = false
+            if stopRequested { controller.stopPictureInPicture() }
+        }
     }
     nonisolated func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
-        Task { @MainActor in active = false }
+        Task { @MainActor in finished(controller) }
     }
     nonisolated func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError error: Error) {
-        Task { @MainActor in active = false }
+        Task { @MainActor in finished(controller) }
     }
     nonisolated func pictureInPictureController(_ controller: AVPictureInPictureController,
                                     restoreUserInterfaceForPictureInPictureStopWithCompletionHandler complete: @escaping (Bool) -> Void) {
         Task { @MainActor in
-            self.onRestore?()
-            complete(true)
+            guard self.controller === controller, !stopRequested else { complete(false); return }
+            complete(onRestore?() == true)
         }
     }
 }
@@ -710,6 +881,7 @@ private struct VideoSurface: UIViewRepresentable {
     let videoFill: Bool
     let pictureInPicture: VideoPictureInPicture
     let locked: Bool
+    let fullscreen: Bool
     let tap: () -> Void
     let jump: (Int) -> Void
     let hover: () -> Void
@@ -773,7 +945,8 @@ private struct VideoSurface: UIViewRepresentable {
 
         func gestureRecognizerShouldBegin(_ gesture: UIGestureRecognizer) -> Bool {
             guard let pan = gesture as? UIPanGestureRecognizer, let view = pan.view else { return true }
-            if surface.locked { return false }
+            // Inline, vertical drags scroll the page; brightness and volume drags are fullscreen only.
+            if surface.locked || !surface.fullscreen { return false }
             let v = pan.velocity(in: view)
             return abs(v.y) > abs(v.x) * 1.4
         }

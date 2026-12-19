@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 @MainActor
@@ -8,11 +9,13 @@ struct RoomPage: View {
     let playback: Playback
     var openTitle: (WatchRoom.Snapshot) -> Void
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var code = ""
     @State private var draft = ""
     @State private var network = RoomNetwork()
     @AppStorage("interlude-room-relay") private var relayEndpoint = ""
     @AppStorage("interlude-voice-host-key") private var voiceHostingKey = ""
+    @AppStorage("interlude-friend-volume") private var friendVolume = 1.0
     @State private var working = false
     @State private var error = ""
 
@@ -24,11 +27,12 @@ struct RoomPage: View {
                         TextField("Display name", text: $room.displayName).textContentType(.nickname)
                             .textInputAutocapitalization(.words)
                         Button("Create invite") { run { try await room.begin(network: network, relayEndpoint: relayEndpoint, voiceHostingKey: voiceHostingKey) } }
+                            .buttonStyle(.borderedProminent)
                             .disabled(WatchRoom.clean(room.displayName, limit: 32).isEmpty)
-                        codeEditor
-                        Button("Join with invite") { run { try await room.begin(network: network, invitation: code) } }
+                        codeEntry("4-character code or full invite")
+                        Button("Join room") { run { try await room.begin(network: network, invitation: code); code = "" } }
                             .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || WatchRoom.clean(room.displayName, limit: 32).isEmpty)
-                    }
+                    }.disabled(working)
                     Section {
                         DisclosureGroup("Advanced network settings") {
                             TextField("Room relay (workers.dev)", text: $relayEndpoint).textInputAutocapitalization(.never)
@@ -51,67 +55,47 @@ struct RoomPage: View {
                 }
                 if !room.code.isEmpty && !room.connected {
                     Section(room.hosts ? "Invite" : "Reply") {
+                        if room.code.count == 4 {
+                            Text(room.code).font(.largeTitle.monospaced().bold()).textSelection(.enabled)
+                            Text("One guest · Expires in 10 minutes").font(.footnote)
+                        }
                         ShareLink(item: room.code) { Label(room.hosts ? "Share invite" : "Share reply", systemImage: "square.and.arrow.up") }
-                        Button("Copy code") { UIPasteboard.general.string = room.code }
+                        Button(room.hosts ? "Copy invite" : "Copy reply", systemImage: "document.on.document") {
+                            UIPasteboard.general.string = room.code
+                        }
+                        if room.code.hasPrefix("INTERLUDE-R3:") {
+                            Button("Copy invite for older versions") {
+                                do { UIPasteboard.general.string = try RoomRelay.compatibleInvite(room.code) }
+                                catch { self.error = error.localizedDescription }
+                            }
+                        }
                     }
                 }
                 if room.state == .invite {
                     Section("Friend’s reply") {
-                        codeEditor
-                        Button("Connect") { run { try await room.accept(code) } }
+                        codeEntry("Reply code")
+                        Button("Connect") { run { try await room.accept(code); code = "" } }
                             .disabled(code.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
+                    }.disabled(working)
                 }
                 if room.connected {
+                    voiceSection
                     if !room.friend.isEmpty { activityFeed }
                     if room.hosts, let share = room.offer, let title = share.title {
                         Section { Button("Watch \(title.name) together") { room.dismissOffer(share.media); openTitle(share) } }
                     }
-                    if !room.hosts, room.linked.isEmpty, let share = room.snapshot, let title = share.title {
-                        Section { Button("Open \(title.name)") { openTitle(share) } }
+                    if !room.hosts, room.linked.isEmpty, let share = room.snapshot, share.title != nil || share.source != nil {
+                        Section { Button(share.title.map { "Open \($0.name)" } ?? "Open shared video") { openTitle(share) } }
                     }
-                    if !room.hosts, playback.hasVideo, room.snapshot?.media.isEmpty == false, room.linked.isEmpty {
+                    if !room.hosts, playback.hasVideo, let snapshot = room.snapshot, snapshot.source == nil,
+                       !snapshot.media.isEmpty, room.linked.isEmpty {
                         Section { Button("Sync this video") { room.link(); dismiss() } }
                     }
-                    if room.relayed && room.voiceReady {
-                        Section("Private voice") {
-                            if room.hostedVoice.joined {
-                                Button(room.hostedVoice.microphone ? "Mute microphone" : "Turn on microphone") {
-                                    run { try await room.hostedVoice.setMicrophone(!room.hostedVoice.microphone) }
-                                }
-                                Slider(value: Binding(get: { room.hostedVoice.volume }, set: { room.hostedVoice.volume = $0 })) {
-                                    Text("Voice volume")
-                                }
-                                LabeledContent("Audio output") { AudioRoutePicker().frame(width: 34, height: 30) }
-                                Button("Leave voice") { room.leaveHostedVoice() }
-                            } else {
-                                Button("Join voice", systemImage: "headphones") { run { try await room.joinHostedVoice() } }
-                            }
-                        }
-                    }
-                    if !room.relayed { Section("Voice audio") {
-                        HStack {
-                            LabeledContent("Output", value: audio.output)
-                            AudioRoutePicker().frame(width: 34, height: 30)
-                        }
-                        if !audio.input.isEmpty { LabeledContent("Microphone", value: audio.input) }
-                        if !audio.listening { Button("Enable voice audio") { audio.listen() }.disabled(!room.voiceReady) }
-                        Button(audio.microphone ? "Mute microphone" : "Turn on microphone") {
-                            if audio.microphone { audio.muteMicrophone() }
-                            else {
-                                run { await audio.enableMicrophone { room.connected && room.voiceReady } }
-                            }
-                        }.disabled(!room.voiceReady)
-                        if audio.microphone {
-                            Text("Some Bluetooth headsets switch to call-quality audio while the mic is on.")
-                                .font(.footnote).foregroundStyle(.secondary)
-                        }
-                        if !audio.notice.isEmpty { Text(audio.notice).font(.footnote) }
-                    } }
                     Section {
                         Toggle("Follow friend’s subtitle language", isOn: $room.followCaptions)
                             .onChange(of: room.followCaptions) { _, follow in
-                                if follow, let language = room.language { playback.matchCaption(language) }
+                                if follow { playback.useSubtitleDefaults() }
+                                else { playback.restoreCaptions() }
                             }
                     }
                 }
@@ -120,9 +104,58 @@ struct RoomPage: View {
                 }
                 if !error.isEmpty { Section { Text(error).foregroundStyle(.orange) } }
         }
-        .disabled(working)
         .navigationTitle("Watch Together")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { applyVoiceVolume(friendVolume) }
+        .onChange(of: friendVolume) { _, value in applyVoiceVolume(value) }
+    }
+
+    private var voiceSection: some View {
+        let joined = room.relayed ? room.hostedVoice.joined : audio.listening
+        let microphone = room.relayed ? room.hostedVoice.microphone : audio.microphone
+        return Section("Voice chat") {
+            if room.voiceReady {
+                if joined {
+                    LabeledContent("Microphone", value: microphone ? "On" : "Muted")
+                    Button(microphone ? "Mute microphone" : "Turn on microphone",
+                           systemImage: microphone ? "mic.slash" : "mic") {
+                        if room.relayed {
+                            run { try await room.hostedVoice.setMicrophone(!microphone) }
+                        } else if microphone {
+                            audio.muteMicrophone()
+                        } else {
+                            run { await audio.enableMicrophone { scenePhase != .background && room.connected && room.voiceReady && audio.listening } }
+                        }
+                    }.disabled(working || room.hostedVoice.changingMicrophone)
+                    Slider(value: $friendVolume, in: 0...1, step: 0.05) {
+                        Text("Friend’s volume")
+                    }.accessibilityValue(Text(friendVolume.formatted(.percent.precision(.fractionLength(0)))))
+                    HStack {
+                        LabeledContent("Output", value: audio.output)
+                        AudioRoutePicker().frame(width: 44, height: 44)
+                    }
+                    if !audio.input.isEmpty, microphone { LabeledContent("Input", value: audio.input) }
+                    Button("Leave voice", systemImage: "phone.down") {
+                        if room.relayed { room.leaveHostedVoice() } else { audio.stop() }
+                    }
+                } else {
+                    Button("Join voice", systemImage: "headphones") {
+                        if room.relayed { run { try await room.joinHostedVoice() } } else { audio.listen() }
+                    }.disabled(working)
+                    Text("You’ll join with your microphone muted.").font(.footnote).foregroundStyle(.secondary)
+                }
+            } else {
+                Text(room.relayed ? "Voice is unavailable in this room. Playback sync is connected." : "Connecting voice chat…")
+                    .font(.footnote).foregroundStyle(.secondary)
+            }
+            if !audio.notice.isEmpty { Text(audio.notice).font(.footnote).foregroundStyle(.secondary) }
+        }
+    }
+
+    private func applyVoiceVolume(_ value: Double) {
+        let volume = min(1, max(0, value))
+        audio.voiceVolume = volume
+        room.hostedVoice.volume = volume
     }
 
     private var activityFeed: some View {
@@ -166,10 +199,21 @@ struct RoomPage: View {
         if room.chat(draft) { draft = "" }
     }
 
-    private var codeEditor: some View {
-        TextEditor(text: $code).font(.caption.monospaced()).frame(minHeight: 64)
-            .textInputAutocapitalization(.never).autocorrectionDisabled()
-            .accessibilityLabel("Interlude room code")
+    private func codeEntry(_ title: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(title)
+                Spacer()
+                PasteButton(payloadType: String.self) { values in
+                    if let pasted = values.first { code = String(pasted.prefix(24_000)) }
+                }
+                .labelStyle(.iconOnly)
+            }
+            TextField(title, text: $code, axis: .vertical)
+                .lineLimit(1...3).font(.caption.monospaced())
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+                .accessibilityLabel(title)
+        }
     }
 
     private func run(_ operation: @escaping () async throws -> Void) {
@@ -191,15 +235,18 @@ struct TorBoxLibrary: View {
     let resume: HistoryEntry.Playback?
     let sourcePicker: Bool
     var modal = false
+    var roomSourceHint: String? = nil
     var openConnections: () -> Void = {}
     var select: (SourceVideo, URL) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var videos: [SourceVideo] = []
     @State private var enteredKey = ""
     @State private var working = false
+    @State private var operationTask: Task<Void, Never>?
     @State private var message = ""
     @State private var showAll = false
     @State private var refreshing = false
+    @State private var refreshID = UUID()
     @State private var query = ""
 
     private var matches: [SourceVideo] { resume.map { selection in videos.filter { $0.matches(selection) } } ?? [] }
@@ -212,6 +259,7 @@ struct TorBoxLibrary: View {
         }
         NavigationStack {
             List {
+                if let roomSourceHint { Text(roomSourceHint).foregroundStyle(.secondary) }
                 if connections.connected.contains(.torbox) {
                     if let resume { Text("Choose the video for \(resume.label ?? resume.media.title).").foregroundStyle(.secondary) }
                     if let resume, resume.media.kind == "movie" || resume.episode != nil {
@@ -226,41 +274,38 @@ struct TorBoxLibrary: View {
                         else { Toggle("Show all videos", isOn: $showAll) }
                     }
                     if !query.isEmpty && filtered.isEmpty { ContentUnavailableView.search(text: query) }
-                    let ranked = filtered.sorted { SourceSelection.rank($0.title) > SourceSelection.rank($1.title) }
-                    ForEach(Array(ranked.enumerated()), id: \.element.id) { index, item in
+                    ForEach(filtered) { item in
                         let meta = SourceSelection.parseMeta(item.title)
                         HStack {
                             Button {
-                                perform { select(item, try await TorBox.url(for: item)) }
+                                openDownload(item)
                             } label: {
                                 VStack(alignment: .leading, spacing: 5) {
                                     Text(meta.cleanTitle).font(.headline).lineLimit(2)
-                                    if !meta.badges.isEmpty || (index == 0 && resume != nil) {
-                                        HStack(spacing: 5) {
-                                            if index == 0 && resume != nil {
-                                                Text("Best match")
-                                                    .font(.caption2.bold())
-                                                    .padding(.horizontal, 6).padding(.vertical, 2)
-                                                    .background(Color.accentColor.opacity(0.22), in: Capsule())
-                                                    .foregroundStyle(Color.accentColor)
-                                            }
-                                            ForEach(meta.badges, id: \.self) { badge in
-                                                Text(badge)
-                                                    .font(.caption2.weight(.semibold))
-                                                    .padding(.horizontal, 6).padding(.vertical, 2)
-                                                    .background(Color.primary.opacity(0.1), in: Capsule())
-                                            }
-                                        }
+                                    if !meta.badges.isEmpty {
+                                        Text(meta.badges.joined(separator: " · ")).font(.caption).foregroundStyle(.secondary)
                                     }
                                     if !item.collection.isEmpty { Text(item.collection).font(.caption).foregroundStyle(.secondary).lineLimit(1) }
                                 }.frame(maxWidth: .infinity, alignment: .leading)
-                            }.buttonStyle(.plain)
+                            }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                Button(sourcePicker ? "Use this source" : "Play", systemImage: "play.fill") { openDownload(item) }
+                                let saved = store.list.contains { $0.key == item.id }
+                                Button(saved ? "Remove from My List" : "Add to My List",
+                                       systemImage: saved ? "bookmark.slash" : "bookmark") {
+                                    store.toggleSaved(item.playback.media)
+                                }
+                                Button("Copy filename", systemImage: "doc.on.doc") { UIPasteboard.general.string = item.title }
+                            }
                             let saved = store.list.contains(where: { $0.key == item.id })
                             Button { store.toggleSaved(item.playback.media) } label: { Image(systemName: saved ? "bookmark.fill" : "bookmark") }
                                 .buttonStyle(.borderless).accessibilityLabel(saved ? "Remove from My List" : "Save to My List")
                         }
                     }
                 } else if sourcePicker {
+                    Text("Interlude plays titles and downloads from your TorBox account. Connect it once and you'll continue from here. Your key stays on this phone.")
+                        .foregroundStyle(.secondary)
                     SecureField("TorBox API key", text: $enteredKey).textInputAutocapitalization(.never).autocorrectionDisabled()
                     Button("Connect TorBox") {
                         perform {
@@ -286,17 +331,24 @@ struct TorBoxLibrary: View {
             }
             .refreshable { await refresh() }
         }
+        .onDisappear { operationTask?.cancel() }
     }
 
     private func refresh() async {
-        guard let key = TorBox.key() else { videos = []; refreshing = false; return }
+        let ticket = UUID()
+        refreshID = ticket
+        guard let key = TorBox.key() else { videos = []; message = ""; refreshing = false; return }
         refreshing = true
-        defer { if !Task.isCancelled { refreshing = false } }
+        defer { if refreshID == ticket { refreshing = false } }
         do {
             let files = try await TorBox.library(key: key)
-            if !Task.isCancelled { videos = files; message = "" }
+            guard !Task.isCancelled, refreshID == ticket else { return }
+            let profile = QualityProfile.current
+            videos = files.map { (video: $0, score: SourceSelection.rank($0.title, profile: profile)) }
+                .sorted { $0.score > $1.score }.map { $0.video }
+            message = ""
         } catch {
-            if !Task.isCancelled { message = error.localizedDescription }
+            if !Task.isCancelled, refreshID == ticket { message = error.localizedDescription }
         }
     }
 
@@ -304,10 +356,18 @@ struct TorBoxLibrary: View {
         guard !working else { return }
         working = true
         message = ""
-        Task {
+        operationTask = Task {
             defer { working = false }
             do { try await operation() }
-            catch { message = error.localizedDescription }
+            catch { if !Task.isCancelled { message = error.localizedDescription } }
+        }
+    }
+
+    private func openDownload(_ item: SourceVideo) {
+        perform {
+            let url = try await TorBox.url(for: item)
+            try Task.checkCancellation()
+            select(item, url)
         }
     }
 }
@@ -324,6 +384,7 @@ struct HistoryPage: View {
     @State private var importing = false
     @State private var exporting = false
     @State private var message = ""
+    @State private var removed: HistoryEntry?
 
     var body: some View {
         NavigationStack {
@@ -337,6 +398,17 @@ struct HistoryPage: View {
                         Button("Downloads", systemImage: "tray.full", action: downloads)
                             .labelStyle(.iconOnly).buttonStyle(.bordered)
                     }.padding(.horizontal)
+                    if let removed {
+                        HStack {
+                            Text("Removed from history").font(.subheadline)
+                            Spacer()
+                            Button("Undo") {
+                                store.restore(removed)
+                                self.removed = nil
+                            }.font(.subheadline.weight(.semibold))
+                            Button("Dismiss", systemImage: "xmark") { self.removed = nil }.labelStyle(.iconOnly)
+                        }.padding(.horizontal)
+                    }
                     if mode == .saved { savedGrid }
                     else { historyList }
                     if !message.isEmpty { Text(message).font(.footnote).foregroundStyle(.secondary).padding(.horizontal) }
@@ -374,10 +446,18 @@ struct HistoryPage: View {
                         if item.id != nil && item.provider != "tvmaze" && (item.kind == "movie" || item.kind == "tv") {
                             NavigationLink {
                                 CatalogueDetail(item: CatalogueTitle(snapshot: item), history: store, play: play)
-                            } label: { poster(item) }.buttonStyle(.plain)
+                            } label: { poster(item) }
+                            .buttonStyle(.plain)
+                            .contextMenu {
+                                CatalogueTitleActions(item: CatalogueTitle(snapshot: item), history: store, play: play)
+                            }
                         } else {
                             Button { play(.init(id: item.key, media: item, label: nil, episode: nil), false) } label: { poster(item) }
                                 .buttonStyle(.plain)
+                                .contextMenu {
+                                    Button("Remove from My List", systemImage: "bookmark.slash", role: .destructive) { store.toggleSaved(item) }
+                                    Button("Copy title", systemImage: "doc.on.doc") { UIPasteboard.general.string = item.title }
+                                }
                         }
                     }
                 }
@@ -391,7 +471,6 @@ struct HistoryPage: View {
             Text(item.title).font(.subheadline.weight(.semibold)).lineLimit(2)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .contextMenu { Button("Remove from My List", systemImage: "bookmark.slash", role: .destructive) { store.toggleSaved(item) } }
     }
 
     private var historyList: some View {
@@ -426,14 +505,29 @@ struct HistoryPage: View {
                                 }
                                 Spacer(minLength: 0)
                             }.contentShape(Rectangle())
-                        }.buttonStyle(.plain)
+                        }
+                        .buttonStyle(.plain)
+                        .contextMenu { historyActions(entry) }
                         Menu {
-                            Button(entry.complete ? "Play again" : "Resume", systemImage: "play.fill") { play(entry.playback, false) }
-                            Button("Remove", systemImage: "trash", role: .destructive) { store.remove(entry) }
+                            historyActions(entry)
                         } label: { Label("History actions", systemImage: "ellipsis.circle").labelStyle(.iconOnly).frame(width: 40, height: 44) }
                     }.padding(.horizontal)
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private func historyActions(_ entry: HistoryEntry) -> some View {
+        let complete = store.isWatched(entry.playback)
+        Button(complete ? "Play again" : "Resume", systemImage: "play.fill") { play(entry.playback, false) }
+        Button(complete ? "Mark unwatched" : "Mark watched", systemImage: complete ? "circle" : "checkmark.circle") {
+            store.setWatched(entry.playback, complete: !complete)
+        }
+        Button("Copy title", systemImage: "doc.on.doc") { UIPasteboard.general.string = entry.playback.media.title }
+        Button("Remove from history", systemImage: "trash", role: .destructive) {
+            store.remove(entry)
+            removed = entry
         }
     }
 

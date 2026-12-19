@@ -1,14 +1,20 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 @MainActor
 struct ProfilePage: View {
     let store: HistoryStore
+    let playback: Playback
     @ObservedObject var connections: PlaybackConnections
     @Binding var showConnections: Bool
+    @State private var privateCode = ""
     @State private var code = ""
     @State private var message = ""
     @State private var busy = false
+    @State private var exporting = false
+    @Binding var importing: Bool
+    @State private var document: ProfileTransferDocument?
     @State private var name = ""
     @State private var bgColor = Color(red: 0.05, green: 0.06, blue: 0.07)
     @State private var accentColor = Color(red: 0.64, green: 0.91, blue: 0.81)
@@ -55,6 +61,8 @@ struct ProfilePage: View {
                     Text(qualityProfile.summary)
                         .font(.caption).foregroundStyle(.secondary)
                 }
+
+                PlaybackLanguageSettings(playback: playback)
 
                 Section("Appearance") {
                     ScrollView(.horizontal, showsIndicators: false) {
@@ -145,7 +153,33 @@ struct ProfilePage: View {
                     }
                 }.disabled(busy)
 
+                Section("Private sync") {
+                    Text("Optional · Sync My List, ratings and viewing history through London. Only share the 4-character room invite with friends.")
+                    if store.syncLinked {
+                        Button("Sync now") { Task { await store.syncLondon() } }
+                        Button("Disconnect", role: .destructive) { store.unlinkLondon() }
+                    } else {
+                        SecureField("Private sync code", text: $privateCode)
+                            .textInputAutocapitalization(.never).autocorrectionDisabled()
+                        Button("Connect") {
+                            let value = privateCode.trimmingCharacters(in: .whitespacesAndNewlines)
+                            privateCode = ""
+                            Task { await store.syncLondon(code: value) }
+                        }.disabled(privateCode.isEmpty)
+                    }
+                    if !store.syncStatus.isEmpty { Text(store.syncStatus).font(.footnote) }
+                }.disabled(store.syncing)
+
                 Section("Transfer profile") {
+                    Button("Save profile file", systemImage: "square.and.arrow.up") {
+                        let profile = store.profile
+                        run {
+                            let exported = try await Task.detached { try profile.encode() }.value
+                            document = ProfileTransferDocument(code: exported)
+                            exporting = true
+                        }
+                    }
+                    Button("Import profile file", systemImage: "folder") { importing = true }
                     Button("Copy profile code") {
                         let profile = store.profile
                         run {
@@ -174,6 +208,22 @@ struct ProfilePage: View {
             }
             .navigationTitle("Profile")
             .navigationBarTitleDisplayMode(.inline)
+            .fileExporter(isPresented: $exporting, document: document, contentType: .plainText,
+                          defaultFilename: "interlude-profile") { result in
+                document = nil
+                switch result {
+                case .success: message = "Profile file saved."
+                case .failure(let error): message = error.localizedDescription
+                }
+            }
+            .fileImporter(isPresented: $importing, allowedContentTypes: [.plainText, .data]) { result in
+                run {
+                    let url = try result.get()
+                    let profile = try await Task.detached { try ProfileFile.read(from: url) }.value
+                    store.apply(profile)
+                    message = "Profile imported."
+                }
+            }
             .navigationDestination(isPresented: $showConnections) { ConnectionsPage(connections: connections) }
             .onAppear {
                 connections.refresh()
@@ -208,5 +258,22 @@ struct ProfilePage: View {
             do { try await work() }
             catch { message = error.localizedDescription }
         }
+    }
+}
+
+private struct ProfileTransferDocument: FileDocument {
+    static let readableContentTypes: [UTType] = [.plainText]
+    let code: String
+
+    init(code: String) { self.code = code }
+
+    init(configuration: ReadConfiguration) throws {
+        guard let bytes = configuration.file.regularFileContents,
+              let code = String(data: bytes, encoding: .utf8) else { throw ProfileError.invalid }
+        self.code = code
+    }
+
+    func fileWrapper(configuration: WriteConfiguration) throws -> FileWrapper {
+        FileWrapper(regularFileWithContents: Data(code.utf8))
     }
 }

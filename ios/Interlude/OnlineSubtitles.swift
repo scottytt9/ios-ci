@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 struct OnlineSubtitle: Identifiable, Hashable, Sendable {
     let id: String
@@ -26,20 +29,23 @@ enum OnlineSubtitles {
         }
     }
 
-    private final class RedirectGuard: NSObject, URLSessionTaskDelegate {
-        private var hops = 0
+    private static let byteLimit = 4 * 1024 * 1024
+    private static let manualLimit = 28
+    private static let endpointHost = "opensubtitles-v3.strem.io"
 
-        func urlSession(_ session: URLSession, task: URLSessionTask,
-                        willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest,
-                        completionHandler: @escaping (URLRequest?) -> Void) {
-            hops += 1
-            guard hops <= 2, OnlineSubtitles.allowedURL(request.url) else {
-                completionHandler(nil)
-                return
-            }
-            completionHandler(request)
-        }
+    private static let listings = CatalogueTransfer(configuration: configuration()) {
+        $0.host == endpointHost && allowedURL($0)
+    }
+    private static let downloads = CatalogueTransfer(configuration: configuration(), redirects: .acceptedHosts(limit: 2)) {
+        allowedURL($0)
+    }
+
+    private static func configuration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.timeoutIntervalForRequest = 10
+        configuration.timeoutIntervalForResource = 15
+        configuration.httpShouldSetCookies = false
+        return configuration
     }
 
     static func allowedURL(_ url: URL?) -> Bool {
@@ -53,115 +59,127 @@ enum OnlineSubtitles {
             || host == "opensubtitles.org" || host.hasSuffix(".opensubtitles.org")
     }
 
-    static func lookup(for selection: HistoryEntry.Playback?) async throws -> [OnlineSubtitle] {
+    static func lookup(for selection: HistoryEntry.Playback?, preferredLanguage: String? = nil) async throws -> [OnlineSubtitle] {
         guard let selection else { throw Failure.missingSelection }
+        let data = try await listing(for: selection)
+        return try manualTracks(in: data, preferredLanguage: preferredLanguage)
+    }
+
+    static func preferredCaptions(for selection: HistoryEntry.Playback, language: String) async throws -> ExternalCaptions? {
+        guard let language = TrackLanguage.normalize(language) else { return nil }
+        let data = try await listing(for: selection)
+        guard let track = try preferredTrack(in: data, language: language) else { return nil }
+        let text = try await download(track.url)
+        try Task.checkCancellation()
+        let captions = try ExternalCaptions(name: track.label, text: text)
+        try Task.checkCancellation()
+        return captions
+    }
+
+    private static func listing(for selection: HistoryEntry.Playback) async throws -> Data {
+        try Task.checkCancellation()
         let media = selection.media
         guard media.kind == "movie" || media.kind == "tv" else { throw Failure.unsupportedKind }
+        if media.kind == "tv", selection.episode.map({ $0.season >= 0 && $0.number >= 1 }) != true {
+            throw Failure.episodeRequired
+        }
         guard let imdb = try await Catalogue.imdb(media),
               imdb.range(of: "^tt[0-9]{7,12}$", options: .regularExpression) != nil else {
             throw Failure.missingImdb
         }
+        try Task.checkCancellation()
         let route: String
-        if media.kind == "movie" {
-            route = "movie/\(imdb)"
-        } else {
-            guard let episode = selection.episode, episode.number >= 1 else { throw Failure.episodeRequired }
+        if media.kind == "tv", let episode = selection.episode {
             route = "series/\(imdb):\(episode.season):\(episode.number)"
+        } else {
+            route = "movie/\(imdb)"
         }
-        guard let endpoint = URL(string: "https://opensubtitles-v3.strem.io/subtitles/\(route).json") else {
+        guard let endpoint = URL(string: "https://\(endpointHost)/subtitles/\(route).json") else {
             throw Failure.invalidResponse
         }
         var request = URLRequest(url: endpoint, timeoutInterval: 10)
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let (data, response) = try await URLSession.shared.data(for: request)
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              data.count <= 4 * 1024 * 1024,
-              let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        let (data, response) = try await transfer(request, through: listings)
+        guard (200..<300).contains(response.statusCode) else { throw Failure.invalidResponse }
+        return data
+    }
+
+    private static func rows(in data: Data) throws -> [Any] {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw Failure.invalidResponse
         }
-        let rows = root["subtitles"] as? [[String: Any]] ?? []
-        var result: [OnlineSubtitle] = []
+        return root["subtitles"] as? [Any] ?? []
+    }
+
+    private static func candidate(in raw: Any) -> (lang: String, url: URL)? {
+        guard let row = raw as? [String: Any],
+              let rawURL = (row["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let url = URL(string: rawURL), allowedURL(url) else { return nil }
+        let language = (row["lang"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return (language.isEmpty || language.utf8.count > 64 ? "und" : language.lowercased(), url)
+    }
+
+    static func manualTracks(in data: Data, preferredLanguage: String?) throws -> [OnlineSubtitle] {
+        let language = TrackLanguage.normalize(preferredLanguage) ?? "en"
+        var groups: [Int: [OnlineSubtitle]] = [:]
         var counts: [String: Int] = [:]
-        for row in rows {
-            if result.count >= 28 { break }
-            guard let raw = (row["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  let url = URL(string: raw),
-                  allowedURL(url) else { continue }
-            let langRaw = (row["lang"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "und"
-            let lang = langRaw.isEmpty ? "und" : langRaw
-            let nextCount = (counts[lang] ?? 0) + 1
-            if nextCount > 4 { continue }
-            counts[lang] = nextCount
-            let id = (row["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "\(lang)-\(nextCount)"
-            let base = languageLabel(lang)
-            let label = nextCount > 1 ? "\(base) #\(nextCount)" : base
-            result.append(OnlineSubtitle(id: id, lang: lang, label: label, url: url))
+        var seen: [String: Set<URL>] = [:]
+        for (index, row) in try rows(in: data).enumerated() {
+            guard let candidate = candidate(in: row) else { continue }
+            let normalized = TrackLanguage.identify(candidate.lang)
+            let score = TrackLanguage.matchScore(for: language, candidate: normalized)
+            let count = (counts[candidate.lang] ?? 0) + 1
+            guard count <= 4, (groups[score]?.count ?? 0) < manualLimit,
+                  seen[candidate.lang, default: []].insert(candidate.url).inserted else { continue }
+            counts[candidate.lang] = count
+            let base = normalized.map(TrackLanguage.label) ?? candidate.lang.uppercased()
+            let label = count > 1 ? "\(base) #\(count)" : base
+            groups[score, default: []].append(OnlineSubtitle(id: String(index), lang: candidate.lang, label: label, url: candidate.url))
         }
-        var english: [OnlineSubtitle] = []
-        var other: [OnlineSubtitle] = []
-        for item in result {
-            if item.lang == "eng" || item.lang == "en" { english.append(item) }
-            else { other.append(item) }
+        return Array(groups.keys.sorted(by: >).lazy.flatMap { groups[$0] ?? [] }.prefix(manualLimit))
+    }
+
+    static func preferredTrack(in data: Data, language: String) throws -> OnlineSubtitle? {
+        var best: OnlineSubtitle?
+        var bestScore = 0
+        var ambiguous = false
+        for (index, row) in try rows(in: data).enumerated() {
+            guard let candidate = candidate(in: row) else { continue }
+            let normalized = TrackLanguage.identify(candidate.lang)
+            let score = TrackLanguage.matchScore(for: language, candidate: normalized)
+            guard score > 0, score >= bestScore else { continue }
+            if score > bestScore {
+                bestScore = score
+                ambiguous = false
+                let label = normalized.map(TrackLanguage.label) ?? candidate.lang.uppercased()
+                best = OnlineSubtitle(id: String(index), lang: candidate.lang, label: label, url: candidate.url)
+            } else if candidate.url != best?.url {
+                // The provider identifies the title and language, and may return several differently timed cuts.
+                ambiguous = true
+            }
         }
-        return english + other
+        return ambiguous ? nil : best
     }
 
     static func download(_ url: URL) async throws -> String {
         guard allowedURL(url) else { throw Failure.unsupportedURL }
-        let guardDelegate = RedirectGuard()
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 10
-        config.timeoutIntervalForResource = 15
-        let session = URLSession(configuration: config, delegate: guardDelegate, delegateQueue: nil)
-        defer { session.finishTasksAndInvalidate() }
-
         var request = URLRequest(url: url, timeoutInterval: 10)
         request.setValue("*/*", forHTTPHeaderField: "Accept")
-        let (data, response): (Data, URLResponse)
-        do {
-            (data, response) = try await session.data(for: request)
-        } catch let urlError as URLError where urlError.code == .cancelled {
-            throw Failure.tooManyRedirects
-        }
-        guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode),
-              allowedURL(http.url ?? url) else {
-            throw Failure.unreadable
-        }
-        guard data.count <= 4 * 1024 * 1024 else { throw Failure.tooLarge }
-        guard let text = String(data: data, encoding: .utf8)
-                ?? String(data: data, encoding: .utf16)
-                ?? String(data: data, encoding: .isoLatin1) else {
-            throw Failure.unreadable
-        }
+        let (data, response) = try await transfer(request, through: downloads)
+        guard (200..<300).contains(response.statusCode) else { throw Failure.unreadable }
+        guard let text = ExternalCaptions.decode(data) else { throw Failure.unreadable }
         return text
     }
 
-    private static func languageLabel(_ code: String) -> String {
-        switch code {
-        case "eng", "en": return "English"
-        case "spa", "es": return "Spanish"
-        case "fre", "fra", "fr": return "French"
-        case "ger", "deu", "de": return "German"
-        case "ita", "it": return "Italian"
-        case "por", "pt": return "Portuguese"
-        case "pob", "pt-br": return "Portuguese (BR)"
-        case "dut", "nld", "nl": return "Dutch"
-        case "jpn", "ja": return "Japanese"
-        case "kor", "ko": return "Korean"
-        case "chi", "zho", "zh": return "Chinese"
-        case "ara", "ar": return "Arabic"
-        case "rus", "ru": return "Russian"
-        case "pol", "pl": return "Polish"
-        case "tur", "tr": return "Turkish"
-        case "swe", "sv": return "Swedish"
-        case "nor", "no": return "Norwegian"
-        case "dan", "da": return "Danish"
-        case "fin", "fi": return "Finnish"
-        case "hin", "hi": return "Hindi"
-        case "ind", "id": return "Indonesian"
-        case "vie", "vi": return "Vietnamese"
-        case "ukr", "uk": return "Ukrainian"
-        default: return code.uppercased()
+    private static func transfer(_ request: URLRequest, through transfer: CatalogueTransfer) async throws -> CatalogueTransfer.Response {
+        do {
+            let result = try await transfer.data(for: request, limit: byteLimit)
+            try Task.checkCancellation()
+            return result
+        } catch CatalogueTransfer.Failure.tooLarge {
+            throw Failure.tooLarge
+        } catch CatalogueTransfer.Failure.tooManyRedirects {
+            throw Failure.tooManyRedirects
         }
     }
 }

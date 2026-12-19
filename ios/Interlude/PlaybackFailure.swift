@@ -50,6 +50,11 @@ enum PlaybackFailure {
         ["mkv", "webm", "avi", "m2ts", "ts", "flv", "wmv", "mpg", "mpeg", "ogv"].contains((filename as NSString).pathExtension.lowercased())
     }
 
+    static func startupTimeoutMessage(local: Bool) -> String {
+        local ? "This video took too long to open. Try opening it again in Files." :
+            "This video took too long to open. Check your connection, then retry or choose another source."
+    }
+
     func message(local: Bool, compatibility: Bool) -> String {
         switch self {
         case .access: return local ? "The iPhone couldn’t read this file. Reopen it from Files." :

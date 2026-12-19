@@ -4,6 +4,7 @@ pub mod captions;
 pub mod catalogue;
 pub mod client;
 pub mod http_cache;
+pub mod live_tv;
 pub mod profile;
 pub mod room;
 pub mod source_selection;

@@ -4,7 +4,7 @@ import SwiftUI
 
 enum ArtworkResult: @unchecked Sendable {
     case image(CGImage)
-    /// A smaller rendition, shown after the full size failed. It isn't cached, so it upgrades later.
+    /// A smaller rendition shown until another attempt can upgrade it.
     case fallback(CGImage)
     /// The image doesn't exist or can't be decoded.
     case unavailable
@@ -43,114 +43,149 @@ actor ArtworkCache {
     static let shared = ArtworkCache()
 
     func rawImage(address: String, maxPixels: Int = 512) async -> CGImage? {
-        guard let req = ArtworkRequest(address, size: CGSize(width: maxPixels, height: maxPixels), scale: 1),
-              let frame = await load(req).frame else { return nil }
-        return frame
+        guard let request = ArtworkRequest(address, size: CGSize(width: maxPixels, height: maxPixels), scale: 1) else { return nil }
+        return await load(request).frame
     }
 
     private struct Pending {
-        let generation: UUID
-        let task: Task<Void, Never>
+        let generation = UUID()
+        let request: ArtworkRequest
+        var task: Task<Void, Never>?
         var waiters: [UUID: CheckedContinuation<ArtworkResult, Never>]
     }
 
-    private let cache: NSCache<NSString, CGImage> = {
-        let cache = NSCache<NSString, CGImage>()
+    private final class CachedArtwork {
+        let frame: CGImage
+        let expires: Date?
+
+        init(_ frame: CGImage, expires: Date? = nil) {
+            self.frame = frame
+            self.expires = expires
+        }
+    }
+    private let cache: NSCache<NSString, CachedArtwork> = {
+        let cache = NSCache<NSString, CachedArtwork>()
         cache.totalCostLimit = 40 * 1024 * 1024
         return cache
     }()
-    private let session: URLSession = {
+    private let missing: NSCache<NSURL, NSDate> = {
+        let cache = NSCache<NSURL, NSDate>()
+        cache.countLimit = 400
+        return cache
+    }()
+    private let transfer: CatalogueTransfer = {
         let configuration = URLSessionConfiguration.default
-        configuration.httpMaximumConnectionsPerHost = 6
-        configuration.timeoutIntervalForRequest = 15
+        configuration.httpMaximumConnectionsPerHost = 4
+        configuration.timeoutIntervalForRequest = 8
+        configuration.timeoutIntervalForResource = 12
         configuration.httpShouldSetCookies = false
         configuration.httpCookieStorage = nil
         let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
             .appendingPathComponent("catalogue-artwork", isDirectory: true)
         configuration.urlCache = URLCache(memoryCapacity: 8 * 1024 * 1024, diskCapacity: 150 * 1024 * 1024, directory: directory)
-        return URLSession(configuration: configuration)
+        return CatalogueTransfer(configuration: configuration) { ArtworkRequest.allowed($0.absoluteString) != nil }
     }()
-    private var pending: [ArtworkRequest: Pending] = [:]
-    /// Images that don't exist, so revisiting a screen doesn't request them again.
-    private var missing: Set<URL> = []
+    private var pending: [String: Pending] = [:]
+    private var queue: [String] = []
+    private var active = 0
+    private let parallelism = 4
 
     func load(_ request: ArtworkRequest) async -> ArtworkResult {
-        if let cached = cache.object(forKey: request.cacheKey) { return .image(cached) }
-        if missing.contains(request.fetchURL) { return .unavailable }
+        let key = request.cacheKey as String
+        if let cached = cache.object(forKey: request.cacheKey) {
+            guard let expires = cached.expires else { return .image(cached.frame) }
+            if expires > Date() { return .fallback(cached.frame) }
+            cache.removeObject(forKey: request.cacheKey)
+        }
+        if let expires = missing.object(forKey: request.fetchURL as NSURL), expires.timeIntervalSinceNow > 0 { return .unavailable }
         let waiter = UUID()
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
                 guard !Task.isCancelled else { continuation.resume(returning: .failed); return }
-                if pending[request] != nil {
-                    pending[request]?.waiters[waiter] = continuation
-                    return
+                if pending[key] != nil {
+                    pending[key]?.waiters[waiter] = continuation
+                } else {
+                    pending[key] = Pending(request: request, waiters: [waiter: continuation])
+                    queue.append(key)
+                    pump()
                 }
-                let generation = UUID()
-                let session = self.session
-                let task = Task.detached(priority: .utility) {
-                    let result = await Self.decode(request, using: session)
-                    await self.complete(request, generation: generation, result: result)
-                }
-                pending[request] = Pending(generation: generation, task: task, waiters: [waiter: continuation])
             }
         } onCancel: {
-            Task { await self.cancel(request, waiter: waiter) }
+            Task { await self.cancel(key, waiter: waiter) }
         }
     }
 
-    private func cancel(_ request: ArtworkRequest, waiter: UUID) {
-        guard let continuation = pending[request]?.waiters.removeValue(forKey: waiter) else { return }
-        continuation.resume(returning: .failed)
-        if pending[request]?.waiters.isEmpty == true { pending.removeValue(forKey: request)?.task.cancel() }
+    private func pump() {
+        while active < parallelism, !queue.isEmpty {
+            let key = queue.removeFirst()
+            guard let job = pending[key], job.task == nil else { continue }
+            active += 1
+            let request = job.request
+            let generation = job.generation
+            let transfer = self.transfer
+            pending[key]?.task = Task.detached(priority: .utility) {
+                let result = await Self.decode(request, using: transfer)
+                await self.complete(key, generation: generation, result: result)
+            }
+        }
     }
 
-    private func complete(_ request: ArtworkRequest, generation: UUID, result: ArtworkResult) {
-        guard pending[request]?.generation == generation, let job = pending.removeValue(forKey: request) else { return }
+    private func cancel(_ key: String, waiter: UUID) {
+        guard let continuation = pending[key]?.waiters.removeValue(forKey: waiter) else { return }
+        continuation.resume(returning: .failed)
+        if pending[key]?.waiters.isEmpty == true {
+            pending.removeValue(forKey: key)?.task?.cancel()
+            queue.removeAll { $0 == key }
+        }
+    }
+
+    private func complete(_ key: String, generation: UUID, result: ArtworkResult) {
+        active -= 1
+        defer { pump() }
+        guard pending[key]?.generation == generation, let job = pending.removeValue(forKey: key) else { return }
+        let request = job.request
         switch result {
-        case .image(let frame): cache.setObject(frame, forKey: request.cacheKey, cost: frame.bytesPerRow * frame.height)
-        case .unavailable: missing.insert(request.fetchURL)
-        case .fallback, .failed: break
+        case .image(let frame):
+            cache.setObject(CachedArtwork(frame), forKey: request.cacheKey, cost: frame.bytesPerRow * frame.height)
+        case .fallback(let frame):
+            // Share the preview during scrolling and allow the next scheduled attempt to upgrade it.
+            cache.setObject(CachedArtwork(frame, expires: Date().addingTimeInterval(8)),
+                forKey: request.cacheKey, cost: frame.bytesPerRow * frame.height)
+        case .unavailable: missing.setObject(Date().addingTimeInterval(10 * 60) as NSDate, forKey: request.fetchURL as NSURL)
+        case .failed: break
         }
         for waiter in job.waiters.values { waiter.resume(returning: result) }
     }
 
-    /// Delays before the second and third attempts.
-    private static let retryDelays: [Duration] = [.milliseconds(800), .milliseconds(2500)]
-
-    /// Downloads the rendition with retries, then tries a smaller rendition once.
-    private static func decode(_ request: ArtworkRequest, using session: URLSession) async -> ArtworkResult {
-        let result = await fetch(request.fetchURL, maxPixels: request.maxPixels, attempts: 3, using: session)
-        guard case .failed = result, !Task.isCancelled, let smaller = request.smallerURL else { return result }
-        if case .image(let frame) = await fetch(smaller, maxPixels: request.maxPixels, attempts: 1, using: session) { return .fallback(frame) }
+    /// Try a smaller rendition before allowing visible artwork to sit empty.
+    private static func decode(_ request: ArtworkRequest, using transfer: CatalogueTransfer) async -> ArtworkResult {
+        let result = await fetch(request.fetchURL, maxPixels: request.maxPixels, using: transfer)
+        guard result.frame == nil, !Task.isCancelled, let smaller = request.smallerURL else { return result }
+        if case .image(let frame) = await fetch(smaller, maxPixels: request.maxPixels, using: transfer) { return .fallback(frame) }
         return result
     }
 
-    private static func fetch(_ url: URL, maxPixels: Int, attempts: Int, using session: URLSession) async -> ArtworkResult {
-        for attempt in 0..<attempts {
-            if attempt > 0 {
-                do { try await Task.sleep(for: retryDelays[min(attempt - 1, retryDelays.count - 1)]) } catch { return .failed }
+    private static func fetch(_ url: URL, maxPixels: Int, using transfer: CatalogueTransfer) async -> ArtworkResult {
+        do {
+            let (data, response) = try await transfer.data(for: URLRequest(url: url), limit: 5 * 1024 * 1024)
+            let status = response.statusCode
+            if status == 200 {
+                guard let frame = thumbnail(data, maxPixels: maxPixels) else { return .unavailable }
+                return .image(frame)
             }
-            do {
-                let (data, response) = try await session.data(from: url)
-                let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-                if status == 200 {
-                    guard data.count <= 5 * 1024 * 1024, let frame = thumbnail(data, maxPixels: maxPixels) else { return .unavailable }
-                    return .image(frame)
-                }
-                // Other client errors won't change on retry; timeouts and rate limits might.
-                if (400..<500).contains(status), status != 408, status != 429 { return .unavailable }
-            } catch {
-                let code = (error as? URLError)?.code
-                if Task.isCancelled || code == .cancelled { return .failed }
-                // Offline: wait for ArtworkNetwork to report the connection instead of retrying now.
-                if code == .notConnectedToInternet || code == .dataNotAllowed || code == .internationalRoamingOff { return .failed }
-            }
-        }
+            if (400..<500).contains(status), status != 408, status != 429 { return .unavailable }
+        } catch CatalogueTransfer.Failure.tooLarge {
+            return .unavailable
+        } catch {}
         return .failed
     }
 
     private static func thumbnail(_ data: Data, maxPixels: Int) -> CGImage? {
-        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary) else { return nil }
+        guard let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = properties[kCGImagePropertyPixelWidth] as? Int,
+              let height = properties[kCGImagePropertyPixelHeight] as? Int,
+              width > 0, height > 0, width <= 8192, height <= 8192, width * height <= 16_000_000 else { return nil }
         return CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,
             kCGImageSourceCreateThumbnailWithTransform: true,
@@ -260,13 +295,13 @@ struct StudioLogoView: View {
     var body: some View {
         Group {
             if let logoImage, loadedAddress == address {
-                Image(decorative: logoImage, scale: scale)
+                Image(logoImage, scale: scale, label: Text(fallback))
                     .resizable()
                     .scaledToFit()
                     .frame(maxWidth: 260, maxHeight: maxHeight, alignment: .leading)
                     .shadow(color: .black.opacity(0.65), radius: 10, y: 4)
                     .transition(.opacity.animation(.easeOut(duration: 0.22)))
-                    .accessibilityLabel(fallback)
+                    .accessibilityAddTraits(.isHeader)
             } else {
                 Text(fallback)
                     .font(.largeTitle.bold())
@@ -308,7 +343,7 @@ struct ShimmerBox: View {
             }
             .onAppear {
                 guard !reduceMotion else { return }
-                withAnimation(.linear(duration: 1.35).repeatForever(autoreverses: false)) {
+                withAnimation(.linear(duration: 1.35).repeatCount(2, autoreverses: false)) {
                     phase = 1.4
                 }
             }
@@ -328,9 +363,7 @@ struct CinemaPressStyle: ButtonStyle {
 
 extension ProfileTheme {
     static func readableAccent(_ hex: String) -> Color {
-        let rgb = channels(hex).map { $0 <= 0.04045 ? $0 / 12.92 : pow(($0 + 0.055) / 1.055, 2.4) }
-        let lum = rgb[0] * 0.2126 + rgb[1] * 0.7152 + rgb[2] * 0.0722
-        if lum >= 0.28 { return color(hex) }
+        if luminance(hex) >= 0.28 { return color(hex) }
         let raw = channels(hex)
         return Color(red: min(1, (raw[0] + 2) / 3), green: min(1, (raw[1] + 2) / 3), blue: min(1, (raw[2] + 2) / 3))
     }

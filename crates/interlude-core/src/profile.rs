@@ -175,6 +175,33 @@ struct ParsedProfile {
     list: Vec<(String, Value)>,
     custom_themes: Vec<(String, Value)>,
     selected_theme: String,
+    /// Title ratings as tier-list letters (S, A, B, C, D). `None` when the document has no ratings field, so importing
+    /// an older profile keeps the ratings already on the device.
+    ratings: Option<Vec<(String, Value)>>,
+}
+
+const RATING_LIMIT: usize = 500;
+const TIERS: [&str; 5] = ["S", "A", "B", "C", "D"];
+
+fn parse_ratings(value: Option<&Value>) -> Option<Vec<(String, Value)>> {
+    let raw = value?.as_array()?;
+    let mut ratings: Vec<(String, Value)> = Vec::new();
+    for item in raw {
+        let Some(obj) = item.as_object() else { continue };
+        let Some(tier) = obj.get("tier").and_then(Value::as_str).filter(|t| TIERS.contains(t)) else { continue };
+        let Some(media) = obj.get("media").and_then(|m| clean_media(m).ok()) else { continue };
+        if media["kind"] == "file" {
+            continue;
+        }
+        let key = media["key"].as_str().unwrap_or("").to_owned();
+        let rating = json!({ "media": media, "tier": tier });
+        if let Some(existing) = ratings.iter_mut().find(|(k, _)| k == &key) {
+            existing.1 = rating;
+        } else if ratings.len() < RATING_LIMIT {
+            ratings.push((key, rating));
+        }
+    }
+    Some(ratings)
 }
 
 impl ParsedProfile {
@@ -363,6 +390,7 @@ impl ParsedProfile {
             list,
             custom_themes,
             selected_theme,
+            ratings: parse_ratings(obj.get("ratings")),
         })
     }
 
@@ -380,7 +408,7 @@ impl ParsedProfile {
             .collect();
         let list_vec: Vec<Value> = self.list.iter().map(|(_, v)| v.clone()).collect();
         let custom_vec: Vec<Value> = self.custom_themes.iter().map(|(_, v)| v.clone()).collect();
-        let doc = json!({
+        let mut doc = json!({
             "format": PROFILE_FORMAT,
             "version": 1,
             "history": {
@@ -395,6 +423,9 @@ impl ParsedProfile {
                 "custom": custom_vec,
             }
         });
+        if let Some(ratings) = &self.ratings {
+            doc["ratings"] = Value::Array(ratings.iter().map(|(_, v)| v.clone()).collect());
+        }
         serde_json::to_string(&doc)
             .map_err(|_| CoreError::InvalidInput("Couldn't serialize profile.".into()))
     }
@@ -490,12 +521,81 @@ pub fn merge_profiles_json(local_json: &str, incoming_json: &str) -> Result<Stri
     local.list = incoming.list;
     local.custom_themes = incoming.custom_themes;
     local.selected_theme = incoming.selected_theme;
+    // Ratings merge per title, the incoming one winning; a code without ratings changes nothing.
+    if let Some(incoming_ratings) = incoming.ratings {
+        let mut merged = incoming_ratings;
+        for (key, rating) in local.ratings.take().unwrap_or_default() {
+            if merged.len() < RATING_LIMIT && !merged.iter().any(|(k, _)| k == &key) {
+                merged.push((key, rating));
+            }
+        }
+        local.ratings = Some(merged);
+    }
     local.to_json()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn rated_profile(ratings: Option<Value>) -> String {
+        let mut doc = json!({
+            "format": PROFILE_FORMAT, "version": 1,
+            "history": { "format": HISTORY_FORMAT, "version": 1, "entries": [], "removals": {} },
+            "list": [], "themes": { "selected": "interlude", "custom": [] }
+        });
+        if let Some(ratings) = ratings {
+            doc["ratings"] = ratings;
+        }
+        doc.to_string()
+    }
+
+    #[test]
+    fn ratings_round_trip_and_drop_invalid_rows() {
+        let json = rated_profile(Some(json!([
+            { "tier": "S", "media": { "key": "movie:1", "kind": "movie", "title": "Loved", "genres": ["Drama"] } },
+            { "tier": "Z", "media": { "key": "movie:2", "kind": "movie", "title": "Bad tier" } },
+            { "tier": "D", "media": { "key": "file:x", "kind": "file", "title": "A file" } },
+            { "tier": "B", "media": { "key": "tv:3", "kind": "tv", "title": "Show" } },
+            { "tier": "D", "media": { "key": "movie:1", "kind": "movie", "title": "Loved" } }
+        ])));
+        let doc: Value = serde_json::from_str(&sanitize_profile_json(&json).unwrap()).unwrap();
+        let ratings = doc["ratings"].as_array().unwrap();
+        assert_eq!(ratings.len(), 2);
+        assert_eq!(ratings[0]["tier"], "D", "a later row for the same title wins");
+        assert_eq!(ratings[1]["media"]["key"], "tv:3");
+        let code = encode_profile_code(&json).unwrap();
+        let decoded: Value = serde_json::from_str(&decode_profile_code(&code).unwrap()).unwrap();
+        assert_eq!(decoded["ratings"], doc["ratings"]);
+    }
+
+    #[test]
+    fn a_profile_without_ratings_keeps_local_ratings() {
+        let plain = rated_profile(None);
+        let canonical: Value = serde_json::from_str(&sanitize_profile_json(&plain).unwrap()).unwrap();
+        assert!(canonical.get("ratings").is_none());
+        let local = rated_profile(Some(json!([{ "tier": "A", "media": { "key": "movie:1", "kind": "movie", "title": "Kept" } }])));
+        let merged: Value = serde_json::from_str(&merge_profiles_json(&local, &plain).unwrap()).unwrap();
+        assert_eq!(merged["ratings"][0]["tier"], "A");
+        let incoming = rated_profile(Some(json!([
+            { "tier": "D", "media": { "key": "movie:1", "kind": "movie", "title": "Kept" } },
+            { "tier": "B", "media": { "key": "tv:2", "kind": "tv", "title": "New" } }
+        ])));
+        let both: Value = serde_json::from_str(&merge_profiles_json(&local, &incoming).unwrap()).unwrap();
+        let tiers: Vec<_> = both["ratings"].as_array().unwrap().iter()
+            .map(|r| format!("{}={}", r["media"]["key"].as_str().unwrap(), r["tier"].as_str().unwrap())).collect();
+        assert_eq!(tiers, ["movie:1=D", "tv:2=B"], "incoming wins per title and adds new ones");
+    }
+
+    #[test]
+    fn the_rows_windows_writes_survive_the_core() {
+        // Exactly what profile-transfer.ts ratingRows() produces.
+        let json = rated_profile(Some(json!([{ "media": { "key": "movie:4", "kind": "movie", "title": "From Windows",
+            "year": "2001", "description": "", "genres": ["Drama"] }, "tier": "A" }])));
+        let doc: Value = serde_json::from_str(&sanitize_profile_json(&json).unwrap()).unwrap();
+        assert_eq!(doc["ratings"][0]["tier"], "A");
+        assert_eq!(doc["ratings"][0]["media"]["key"], "movie:4");
+    }
 
     #[test]
     fn decodes_and_roundtrips_windows_fixture() {

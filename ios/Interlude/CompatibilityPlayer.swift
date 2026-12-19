@@ -6,6 +6,7 @@ final class CompatibilityPlayer {
     struct Track: Identifiable, Equatable {
         let id: Int32
         let name: String
+        let language: String?
     }
 
     let surface = UIView()
@@ -14,6 +15,7 @@ final class CompatibilityPlayer {
     private(set) var ready = false
     private(set) var wantsPlayback: Bool
     private var pendingSeek: Double?
+    private var restoringInitialPosition: Bool
     private var seekRetries = 0
     private var volume: Double
     private var rate: Float
@@ -24,6 +26,7 @@ final class CompatibilityPlayer {
         self.rate = rate
         wantsPlayback = play
         pendingSeek = position > 0 ? position : nil
+        restoringInitialPosition = position > 0
         let media = VLCMedia(url: url)
         media.addOptions([
             "network-caching": 2500,
@@ -53,17 +56,22 @@ final class CompatibilityPlayer {
     var duration: Double { Double(engine.media?.length.value?.int64Value ?? 0) / 1000 }
     var ended: Bool { engine.state == .ended }
     var failed: Bool { engine.state == .error }
-    var playing: Bool { ready && wantsPlayback && engine.isPlaying }
-    var waiting: Bool { !failed && !ended && (!ready || wantsPlayback && (engine.state == .buffering || engine.state == .opening)) }
+    var playing: Bool { ready && !restoringInitialPosition && wantsPlayback && engine.isPlaying }
+    var waiting: Bool { !failed && !ended && (!ready || restoringInitialPosition || wantsPlayback && (engine.state == .buffering || engine.state == .opening)) }
     var seekPending: Bool { pendingSeek != nil }
+
+    func observeSubtitleTime(_ changed: @escaping @MainActor @Sendable () -> Void) -> NSObjectProtocol {
+        NotificationCenter.default.addObserver(forName: Notification.Name(VLCMediaPlayerTimeChanged),
+                                               object: engine, queue: .main) { _ in
+            Task { @MainActor in changed() }
+        }
+    }
 
     func update() {
         if !ready && (engine.state == .playing || engine.isPlaying && engine.hasVideoOut) {
             ready = true
-            if !wantsPlayback { engine.pause() }
-            engine.audio?.volume = Int32((volume * 100).rounded())
-            engine.rate = rate
             applyFill()
+            if !restoringInitialPosition { applyPlaybackIntent() }
         }
         if let pendingSeek, ready {
             if engine.isSeekable {
@@ -78,11 +86,21 @@ final class CompatibilityPlayer {
                 }
             }
         }
+        if restoringInitialPosition && ready && pendingSeek == nil {
+            restoringInitialPosition = false
+            applyPlaybackIntent()
+        }
+    }
+
+    private func applyPlaybackIntent() {
+        if !wantsPlayback { engine.pause() }
+        engine.audio?.volume = Int32((volume * 100).rounded())
+        engine.rate = rate
     }
 
     func play() {
         wantsPlayback = true
-        if ready {
+        if ready && !restoringInitialPosition {
             engine.play()
             engine.rate = rate
         }
@@ -90,7 +108,7 @@ final class CompatibilityPlayer {
 
     func pause() {
         wantsPlayback = false
-        if ready { engine.pause() }
+        if ready && !restoringInitialPosition { engine.pause() }
     }
 
     func seek(_ seconds: Double) {
@@ -101,12 +119,12 @@ final class CompatibilityPlayer {
 
     func setRate(_ value: Float) {
         rate = value
-        if ready { engine.rate = value }
+        if ready && !restoringInitialPosition { engine.rate = value }
     }
 
     func setVolume(_ value: Double) {
         volume = max(0, min(2, value))
-        if ready { engine.audio?.volume = Int32((volume * 100).rounded()) }
+        if ready && !restoringInitialPosition { engine.audio?.volume = Int32((volume * 100).rounded()) }
     }
 
     func setSubtitleDelay(_ seconds: Double) {
@@ -137,17 +155,23 @@ final class CompatibilityPlayer {
         }
     }
 
-    var audioTracks: [Track] { tracks(engine.audioTrackIndexes, engine.audioTrackNames) }
-    var captionTracks: [Track] { tracks(engine.videoSubTitlesIndexes, engine.videoSubTitlesNames) }
+    var trackLists: (audio: [Track], captions: [Track]) {
+        let metadata = engine.media?.tracksInformation as? [[String: Any]] ?? []
+        return (tracks(engine.audioTrackIndexes, engine.audioTrackNames, type: VLCMediaTracksInformationTypeAudio, metadata: metadata),
+                tracks(engine.videoSubTitlesIndexes, engine.videoSubTitlesNames, type: VLCMediaTracksInformationTypeText, metadata: metadata))
+    }
     var audioTrack: Int32 { engine.currentAudioTrackIndex }
     var captionTrack: Int32 { engine.currentVideoSubTitleIndex }
     func selectAudio(_ id: Int32) { engine.currentAudioTrackIndex = id }
     func selectCaption(_ id: Int32) { engine.currentVideoSubTitleIndex = id }
 
-    private func tracks(_ ids: [Any], _ names: [Any]) -> [Track] {
-        zip(ids, names).compactMap { id, name in
+    private func tracks(_ ids: [Any], _ names: [Any], type: String, metadata: [[String: Any]]) -> [Track] {
+        let records = metadata.filter { $0[VLCMediaTracksInformationType] as? String == type }
+        return zip(ids, names).compactMap { id, name in
             guard let number = id as? NSNumber, number.int32Value >= 0, let label = name as? String else { return nil }
-            return Track(id: number.int32Value, name: label)
+            let record = records.first { ($0[VLCMediaTracksInformationId] as? NSNumber)?.int32Value == number.int32Value }
+            let language = TrackLanguage.identify(record?[VLCMediaTracksInformationLanguage] as? String, name: label)
+            return Track(id: number.int32Value, name: label, language: language)
         }
     }
 }
