@@ -239,8 +239,16 @@ final class HistoryStore {
         save()
     }
 
+    var removedFromList: HistoryEntry.Playback.Media?
+    func undoListRemoval() {
+        guard let item = removedFromList else { return }
+        removedFromList = nil
+        if !list.contains(where: { $0.key == item.key }) { toggleSaved(item) }
+    }
+
     func toggleSaved(_ media: HistoryEntry.Playback.Media) {
         let adding = !list.contains(where: { $0.key == media.key })
+        removedFromList = adding ? nil : media
         if adding { list.insert(media, at: 0) } else { list.removeAll { $0.key == media.key } }
         save()
         TraktSync.shared.watchlist(media, add: adding)

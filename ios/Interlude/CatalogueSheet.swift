@@ -579,7 +579,9 @@ struct CataloguePage: View {
     }
 
     private func featured(_ item: CatalogueTitle) -> some View {
-        let saved = history.list.contains { $0.key == item.id }
+        let progress = history.entries.first {
+            $0.playback.media.key == item.id && !history.isWatched($0.playback) && $0.time > 0 && $0.duration > $0.time
+        }
         return VStack(alignment: .leading, spacing: 8) {
             Text(item.media.title).font(.largeTitle.bold()).lineLimit(3).accessibilityAddTraits(.isHeader)
             HStack(spacing: 8) {
@@ -599,9 +601,9 @@ struct CataloguePage: View {
             } label: { Label("Pick for me", systemImage: "shuffle") }
             .font(.subheadline.bold()).tint(.white)
             HStack(spacing: 8) {
-                if item.media.kind == "movie" {
-                    Button { play(item.playback(), false) } label: {
-                        Label("Play", systemImage: "play.fill").frame(maxWidth: .infinity)
+                if item.media.kind == "movie" || progress != nil {
+                    Button { play(progress?.playback ?? item.playback(), false) } label: {
+                        Label(progress == nil ? "Play" : "Resume", systemImage: "play.fill").frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent).foregroundStyle(accentForeground)
                 }
@@ -612,11 +614,6 @@ struct CataloguePage: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.bordered).tint(.white)
-                Button { history.toggleSaved(item.media) } label: {
-                    Image(systemName: saved ? "checkmark" : "plus")
-                }
-                .buttonStyle(.bordered).tint(.white)
-                .accessibilityLabel(saved ? "Remove from My List" : "Add to My List")
             }.controlSize(.large)
         }
         .foregroundStyle(.white).padding(18)
@@ -781,7 +778,13 @@ struct CatalogueTitleActions: View {
         let complete = history.isWatched(title)
         let action = item.media.kind == "tv" ? (complete ? "Mark series unwatched" : "Mark series watched")
             : (complete ? "Mark unwatched" : "Mark watched")
-        Button(action, systemImage: complete ? "circle" : "checkmark.circle") { history.setWatched(title, complete: !complete) }
+        if item.media.kind == "tv" {
+            Menu(action) {
+                Button("Confirm for entire series") { history.setWatched(title, complete: !complete) }
+            }
+        } else {
+            Button(action, systemImage: complete ? "circle" : "checkmark.circle") { history.setWatched(title, complete: !complete) }
+        }
         Button("Copy title", systemImage: "doc.on.doc") { UIPasteboard.general.string = item.media.title }
     }
 }
@@ -875,8 +878,8 @@ struct CatalogueDetail: View {
                                 if let season, loadedSeason == season, !episodes.isEmpty {
                                     let entries = episodes.map { title.playback(season: season, episode: $0) }
                                     let complete = entries.allSatisfy(history.isWatched)
-                                    Button(complete ? "Unwatch season" : "Mark season watched") {
-                                        history.setWatched(entries, complete: !complete)
+                                    Menu(complete ? "Unwatch season" : "Mark season watched") {
+                                        Button("Confirm for \(entries.count) episodes") { history.setWatched(entries, complete: !complete) }
                                     }.font(.caption.weight(.semibold))
                                 }
                             }
@@ -1084,9 +1087,15 @@ struct CatalogueDetail: View {
         }.frame(height: 360)
     }
 
-    private func watched(_ playback: HistoryEntry.Playback) -> some View {
+    @ViewBuilder private func watched(_ playback: HistoryEntry.Playback) -> some View {
         let complete = history.isWatched(playback)
-        return Button(complete ? "Mark unwatched" : "Mark watched") { history.setWatched(playback, complete: !complete) }
+        if playback.media.kind == "tv" && playback.episode == nil {
+            Menu(complete ? "Mark series unwatched" : "Mark series watched") {
+                Button("Confirm for entire series") { history.setWatched(playback, complete: !complete) }
+            }
+        } else {
+            Button(complete ? "Mark unwatched" : "Mark watched") { history.setWatched(playback, complete: !complete) }
+        }
     }
 }
 

@@ -103,6 +103,18 @@ private struct InterludeView: View {
             }
         }
         .animation(reduceMotion ? nil : .easeOut(duration: 0.2), value: playerOpen)
+        .overlay(alignment:.bottom) {
+            if let removed = history.removedFromList, !playerOpen {
+                HStack {
+                    Text("Removed " + removed.title).lineLimit(1)
+                    Button("Undo") { history.undoListRemoval() }
+                }.padding().background(.regularMaterial, in:Capsule()).padding(.bottom,62)
+                    .task(id:removed.key) {
+                        try? await Task.sleep(for:.seconds(7))
+                        if !Task.isCancelled && history.removedFromList?.key == removed.key { history.removedFromList = nil }
+                    }
+            }
+        }
         .overlay(alignment: .top) {
             if quickPlayID != nil {
                 sourceProgress(quickSelection)
@@ -146,7 +158,7 @@ private struct InterludeView: View {
 
             browsing(HistoryPage(store: history, play: openSelection, downloads: showDownloads,
                                  openFile: chooseVideoFile,
-                                 openLink: chooseVideoLink, live: { openLinkedVideo($0, shareLink:false) }))
+                                 openLink: chooseVideoLink, live: { openLinkedVideo($0, shareLink:false, live:true) }))
                 .tabItem { Label("Library", systemImage: "books.vertical") }.tag(Page.library)
 
             browsing(ProfilePage(store: history, playback: playback, connections: connections, showConnections: $showConnections, importing: $importProfile))
@@ -710,7 +722,7 @@ private struct InterludeView: View {
                           openConnections: { downloads = false; openConnections() }, select: selectVideo)
         }
         .sheet(isPresented: $showLink, onDismiss: { replaceDirectPlayback = nil }) {
-            VideoLinkSheet(inRoom: room.connected && (room.hosts || !room.linked.isEmpty), open: openLinkedVideo)
+            VideoLinkSheet(inRoom: room.connected && (room.hosts || !room.linked.isEmpty), open: { openLinkedVideo($0, shareLink:$1) })
         }
         .sheet(isPresented: $settings, onDismiss: {
             if openRoomAfterSettings { openRoomAfterSettings = false; showRoom() }
@@ -796,12 +808,12 @@ private struct InterludeView: View {
         if !room.hosts { room.acknowledgeSource(change) }
     }
 
-    private func openLinkedVideo(_ url: URL, shareLink: Bool) {
+    private func openLinkedVideo(_ url: URL, shareLink: Bool, live: Bool = false) {
         abandonQuickPlay()
         let synchronized = room.connected && (room.hosts || !room.linked.isEmpty)
         let switching = playback.hasVideo && synchronized
-        let replacing = switching || replaceDirectPlayback == playback.generation
-        let label = url.lastPathComponent.isEmpty ? "Online video" : url.lastPathComponent
+        let replacing = !live && (switching || replaceDirectPlayback == playback.generation)
+        let label = live ? "Live TV" : (url.lastPathComponent.isEmpty ? "Online video" : url.lastPathComponent)
         message = ""
         showLink = false
         if switching, !room.hosts, !shareLink { room.unlink() }

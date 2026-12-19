@@ -78,7 +78,7 @@ struct RoomPage: View {
                                 } label: { Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") }
                                     .buttonStyle(.bordered)
                             }.controlSize(.large)
-                            Text("Friends can reuse this code while the room is open.").font(.footnote).foregroundStyle(.secondary)
+                            Text(room.locked ? "Unlock the room to let friends in." : "Friends can reuse this code while the room is open.").font(.footnote).foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity).padding(.vertical, 18)
                     }
                 }
@@ -425,7 +425,6 @@ struct HistoryPage: View {
     var openFile: (() -> Void)? = nil
     var openLink: (() -> Void)? = nil
     var live: (URL) -> Void
-    @State private var unsaved: HistoryEntry.Playback.Media?
     private enum ViewMode: String, CaseIterable { case saved = "My List", history = "History", tiers = "Tiers" }
     @State private var mode = ViewMode.saved
     @State private var importing = false
@@ -454,12 +453,6 @@ struct HistoryPage: View {
                                 self.removed = nil
                             }.font(.subheadline.weight(.semibold))
                             Button("Dismiss", systemImage: "xmark") { self.removed = nil }.labelStyle(.iconOnly)
-                        }.padding(.horizontal)
-                    }
-                    if let unsaved {
-                        Button("Undo removal · " + unsaved.title) {
-                            if !store.list.contains(where:{ $0.key == unsaved.key }) { store.toggleSaved(unsaved) }
-                            self.unsaved = nil
                         }.padding(.horizontal)
                     }
                     if mode == .tiers { tierList }
@@ -537,7 +530,7 @@ struct HistoryPage: View {
                             Button { play(.init(id: item.key, media: item, label: nil, episode: nil), false) } label: { poster(item) }
                                 .buttonStyle(.plain)
                                 .contextMenu {
-                                    Button("Remove from My List", systemImage: "bookmark.slash", role: .destructive) { unsaved = item; store.toggleSaved(item) }
+                                    Button("Remove from My List", systemImage: "bookmark.slash", role: .destructive) { store.toggleSaved(item) }
                                     Button("Copy title", systemImage: "doc.on.doc") { UIPasteboard.general.string = item.title }
                                 }
                         }
@@ -686,7 +679,7 @@ private struct TVChannel: Identifiable {
     let url: URL
     let now: String?
     static func fetch(_ raw: String) async throws -> Data {
-        guard let url = URL(string:raw), url.scheme == "https", url.host != nil else { throw URLError(.badURL) }
+        guard let url = URL(string:raw), url.scheme == "https", url.host != nil, url.user == nil, url.password == nil else { throw URLError(.badURL) }
         let (bytes, response) = try await URLSession(configuration:.ephemeral).bytes(from:url)
         guard (response as? HTTPURLResponse)?.statusCode == 200, response.url?.scheme == "https" else { throw URLError(.badServerResponse) }
         var data = Data()
@@ -711,7 +704,7 @@ private struct TVChannel: Identifiable {
             if line.hasPrefix("#EXTINF:") { info = String(line); continue }
             if line.hasPrefix("#") { continue }
             defer { info = "" }
-            guard !info.isEmpty, let url = URL(string:String(line)), url.scheme == "https", url.host != nil else { continue }
+            guard !info.isEmpty, let url = URL(string:String(line)), url.scheme == "https", url.host != nil, url.user == nil, url.password == nil else { continue }
             let key = info.components(separatedBy:"tvg-id=\"").dropFirst().first?.components(separatedBy:"\"").first ?? ""
             let name = info.components(separatedBy:",").last ?? "Channel"
             result.append(Self(id:result.count, name:name, url:url, now:shows[key]))

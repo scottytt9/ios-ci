@@ -33,6 +33,8 @@ struct PlayerSettings: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
+                    } else {
+                        Text("Playback stays at normal speed to keep everyone in sync.").font(.footnote).foregroundStyle(.secondary)
                     }
                     Toggle("Fill screen (zoom)", isOn: Binding(get: { playback.videoFill }, set: { playback.toggleVideoFill($0) }))
                     if playback.nextEpisode != nil && (!room.connected || room.hosts) {
