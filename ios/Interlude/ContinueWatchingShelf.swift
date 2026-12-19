@@ -5,22 +5,22 @@ struct ContinueWatchingShelf: View {
     let history: HistoryStore
     let play: (HistoryEntry.Playback) -> Void
     @ScaledMetric(relativeTo: .body) private var cardWidth = 232.0
-    @State private var removed: HistoryEntry?
+    @State private var removed: String?
     /// Finished episode id to the episode after it, looked up from the catalogue.
     @State private var upNext: [String: HistoryEntry.Playback] = [:]
-    @State private var hidden = Set(UserDefaults.standard.stringArray(forKey: "up-next-hidden-v1") ?? [])
+
 
     /// Up next: the episode after the last one finished, unless that show already has something to resume.
     private var nextEpisodes: [HistoryEntry.Playback] {
         let resuming = Set(history.unfinished.map(\.playback.media.key))
         return history.finishedEpisodes().compactMap { upNext[$0.id] }.filter { next in
-            !resuming.contains(next.media.key) && !hidden.contains(next.id) && !history.isWatched(next)
+            !resuming.contains(next.media.key) && !history.hiddenCards.contains(next.id) && !history.isWatched(next)
                 && !history.entries.contains { entry in entry.id == next.id && entry.time > 0 }
         }
     }
 
     var body: some View {
-        let entries = history.unfinished
+        let entries = history.unfinished.filter { !history.hiddenCards.contains($0.id + "@" + String($0.changed)) }
         let next = nextEpisodes
         // A stack that always exists, so the lookup runs even before anything is shown.
         VStack(spacing: 0) { content(entries: entries, next: next) }
@@ -44,7 +44,7 @@ struct ContinueWatchingShelf: View {
                         Text("Removed from Continue Watching").font(.subheadline)
                         Spacer()
                         Button("Undo") {
-                            history.restore(removed)
+                            history.hideCard(removed, hidden:false)
                             self.removed = nil
                         }.font(.subheadline.weight(.semibold))
                         Button("Dismiss", systemImage: "xmark") { self.removed = nil }
@@ -69,9 +69,10 @@ struct ContinueWatchingShelf: View {
                                                systemImage: saved ? "bookmark.slash" : "bookmark") {
                                             history.toggleSaved(media)
                                         }
-                                        Button("Remove from history", systemImage: "trash", role: .destructive) {
-                                            history.remove(entry)
-                                            removed = entry
+                                        Button("Remove from Continue Watching", systemImage: "xmark") {
+                                            let key = entry.id + "@" + String(entry.changed)
+                                            history.hideCard(key, hidden:true)
+                                            removed = key
                                         }
                                     }
                                     .accessibilityLabel("Resume \(entry.playback.media.title)")
@@ -83,8 +84,8 @@ struct ContinueWatchingShelf: View {
                                     .contextMenu {
                                         Button("Play", systemImage: "play.fill") { play(playback) }
                                         Button("Remove from Continue Watching", systemImage: "xmark", role: .destructive) {
-                                            hidden.insert(playback.id)
-                                            UserDefaults.standard.set(hidden.sorted(), forKey: "up-next-hidden-v1")
+                                            history.hideCard(playback.id, hidden:true)
+                                            removed = playback.id
                                         }
                                     }
                                     .accessibilityLabel("Play \(playback.media.title)")

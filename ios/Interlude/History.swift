@@ -199,6 +199,13 @@ final class HistoryStore {
 
     var document: HistoryFile { HistoryFile(entries: entries, removals: removals) }
     var profile: ProfileFile { ProfileFile(history: document, list: list, themes: themes, ratings: TitleRatings.export()) }
+    private(set) var hiddenCards = Set(UserDefaults.standard.stringArray(forKey:"up-next-hidden-v1") ?? [])
+    func hideCard(_ key: String, hidden: Bool) {
+        if hidden { hiddenCards.insert(key) } else { hiddenCards.remove(key) }
+        if hiddenCards.count > 400, let old = hiddenCards.first(where:{ $0 != key }) { hiddenCards.remove(old) }
+        UserDefaults.standard.set(hiddenCards.sorted(), forKey:"up-next-hidden-v1")
+    }
+
     var unfinished: [HistoryEntry] {
         let completedShows = Dictionary(entries.compactMap { entry -> (String, Int64)? in
             let media = entry.playback.media
