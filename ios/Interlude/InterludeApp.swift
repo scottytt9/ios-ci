@@ -375,6 +375,11 @@ private struct InterludeView: View {
             playerOpen = true
             return
         }
+        if TorBox.key() == nil && (latest.source != nil || latest.title != nil) {
+            room.askForVideo()
+            roomPage = true
+            return
+        }
         if latest.source == nil {
             cancelQuickPlay()
             hostAfterOpening = false
@@ -610,7 +615,22 @@ private struct InterludeView: View {
                 try? await Task.sleep(for: .milliseconds(300))
             }
         }
-        .task { await TraktSync.shared.sync() }
+        .task {
+            if room.state == .idle && RoomRelay.valid(room.recentCode) { roomPage = true }
+            await TraktSync.shared.sync()
+        }
+        .onChange(of: room.requests.first?.id) { _, value in
+            if value != nil { roomPage = true }
+        }
+        .onChange(of: room.approvedVideo) { _, value in
+            guard let url = value, let latest = room.snapshot, room.connected, !room.hosts else { return }
+            room.approvedVideo = nil
+            roomPage = false
+            abandonQuickPlay()
+            playback.open(url, title: latest.title?.name ?? "Shared video", source: latest.title?.playback,
+                          joinMedia: latest.media, joinSource: latest.source)
+            playerOpen = true
+        }
         .onChange(of: scenePhase) { _, phase in
             playback.resetStallWatch()
             if phase != .active { playback.endBoost() }

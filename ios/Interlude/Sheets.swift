@@ -25,6 +25,10 @@ struct RoomPage: View {
                     Section {
                         VStack(spacing: 18) {
                             Image(systemName: "person.2.fill").font(.largeTitle).foregroundStyle(Color.accentColor)
+                            if !joining, RoomRelay.valid(room.recentCode) {
+                                Button("Rejoin " + room.recentCode) { room.begin(invitation: room.recentCode) }.buttonStyle(.borderedProminent)
+                                Button("Forget this room") { room.forgetRoom() }.buttonStyle(.borderless)
+                            }
                             if joining {
                                 Text("Enter room code").font(.title2.bold())
                                 TextField("ABCD", text: $code)
@@ -41,7 +45,7 @@ struct RoomPage: View {
                                     .buttonStyle(.borderedProminent).disabled(!RoomRelay.valid(code))
                                 Button("Back") { joining = false; code = ""; room.close() }.buttonStyle(.borderless)
                             } else {
-                                Text("Watch with a friend").font(.title2.bold())
+                                Text("Watch with friends").font(.title2.bold())
                                 Text("Play, pause and chat in sync.").foregroundStyle(.secondary)
                                 Button { copied = false; room.begin() } label: {
                                     Label("Create room", systemImage: "plus").frame(maxWidth: .infinity)
@@ -63,7 +67,7 @@ struct RoomPage: View {
                             Text("Your room code").font(.headline)
                             Text(room.code).font(.system(size: 50, weight: .bold, design: .monospaced))
                                 .tracking(8).textSelection(.enabled).minimumScaleFactor(0.6).lineLimit(1)
-                            Text("Waiting for your friend…").foregroundStyle(.secondary)
+                            Text(room.hosts ? "Waiting for friends…" : "Waiting for the host to return…").foregroundStyle(.secondary)
                             HStack {
                                 ShareLink(item: room.code) { Label("Share", systemImage: "square.and.arrow.up") }
                                     .buttonStyle(.borderedProminent)
@@ -73,11 +77,26 @@ struct RoomPage: View {
                                 } label: { Label(copied ? "Copied" : "Copy", systemImage: copied ? "checkmark" : "doc.on.doc") }
                                     .buttonStyle(.bordered)
                             }.controlSize(.large)
-                            Text("One guest · Valid for 10 minutes").font(.footnote).foregroundStyle(.secondary)
+                            Text("Friends can reuse this code while the room is open.").font(.footnote).foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity).padding(.vertical, 18)
                     }
                 }
                 if room.connected {
+                    if let request = room.requests.first {
+                        Section("Share this video?") {
+                            Text(request.name + " wants to watch " + playback.title + ". Confirm their number is " + request.pin + ".")
+                            if playback.shareableVideo(for: request.media) != nil {
+                                Text("They’ll get a direct playback link. It may keep working after they leave. Your TorBox key stays here.").font(.footnote)
+                                Button("Share video") { room.answer(request, url: playback.shareableVideo(for: request.media)) }
+                                    .buttonStyle(.borderedProminent)
+                            } else { Text("This video has no shareable TorBox link.") }
+                            Button("Deny", role: .destructive) { room.answer(request, url: nil) }
+                        }
+                    }
+                    Section {
+                        ShareLink(item: room.code) { Label("Room " + room.code + " · Invite friends", systemImage: "square.and.arrow.up") }
+                        if !room.roomNotice.isEmpty { Text(room.roomNotice).font(.footnote) }
+                    }
                     voiceSection
                     if !room.friend.isEmpty { activityFeed }
                     if room.hosts, let share = room.offer, let title = share.title {
@@ -99,7 +118,7 @@ struct RoomPage: View {
                     }
                 }
                 if room.state != .idle && room.state != .disconnected {
-                    Section { Button("Leave room", role: .destructive) { room.close(); joining = false; code = ""; error = "" } }
+                    Section { Button(room.hosts ? "End room" : "Leave room", role: .destructive) { room.close(); joining = false; code = ""; error = "" } }
                 }
                 if !error.isEmpty { Section { Text(error).foregroundStyle(.orange) } }
         }

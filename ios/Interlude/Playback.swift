@@ -697,7 +697,7 @@ final class Playback {
             if lastBufferReport != nil { guestBuffer = RoomBufferGate() }
             lastBufferReport = nil
         }
-        if room.connected, now - lastPublish >= 750 { publish() }
+        if room.connected, now - lastPublish >= (isPlaying || playAfterPeerBuffer != nil ? 1500 : 10000) { publish() }
         if error.isEmpty && transportPlaying && now - lastSave >= 5000 { save() }
         if let deadline = sleepDeadline {
             if now >= deadline {
@@ -1489,6 +1489,13 @@ final class Playback {
            lastSavedProgress.complete == finished { return }
         lastSavedProgress = (time, duration, finished)
         history.record(playback: source, time: time, duration: duration, complete: finished)
+    }
+
+    func shareableVideo(for requestedMedia: String) -> URL? {
+        guard room.hosts, requestedMedia == media, torboxVideo != nil, let url = videoURL,
+              let key = TorBox.key(), !key.isEmpty, let decoded = url.absoluteString.removingPercentEncoding,
+              !decoded.contains(key), !url.absoluteString.contains(key) else { return nil }
+        return WatchRoom.allowedVideo(url.absoluteString)
     }
 
     func publish() {

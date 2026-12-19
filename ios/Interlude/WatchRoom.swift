@@ -197,17 +197,77 @@ final class WatchRoom: NSObject {
 
     var connected: Bool { state == .connected }
 
+    struct VideoRequest: Identifiable {
+        let id: String
+        let media: String
+        let name: String
+        let pin: String
+    }
+    private(set) var requests: [VideoRequest] = []
+    private(set) var pendingVideo = ""
+    var approvedVideo: URL?
+    private(set) var recentCode = UserDefaults.standard.string(forKey: "recent-room") ?? ""
+
+    func askForVideo() {
+        guard connected, !hosts, let snapshot else { return }
+        pendingVideo = snapshot.media
+        roomNotice = "Asking the host to share this video…"
+        send(["kind": "ask-video", "media": snapshot.media])
+    }
+
+    func answer(_ request: VideoRequest, url: URL?) {
+        guard requests.contains(where: { $0.id == request.id }) else { return }
+        requests.removeAll { $0.id == request.id }
+        send(["kind": "video-answer", "request": request.id, "url": url?.absoluteString ?? ""])
+    }
+
+    static func allowedVideo(_ value: String) -> URL? {
+        guard value.utf8.count <= 3072, let url = TorBox.playbackURL(value),
+              let host = url.host?.lowercased(), host != "api.torbox.app",
+              host == "tb-cdn.st" || host.hasSuffix(".tb-cdn.st") || host.hasSuffix(".torbox.app"),
+              url.port == nil || url.port == 443 else { return nil }
+        return url
+    }
+
+    private func remember() {
+        recentCode = code
+        UserDefaults.standard.set(code, forKey: "recent-room")
+    }
+
+    func forgetRoom() {
+        recentCode = ""
+        UserDefaults.standard.removeObject(forKey: "recent-room")
+        TorBox.remove(account: "Room host")
+    }
+
     func begin(invitation: String? = nil) {
         let value = invitation.map(RoomRelay.normalize)
         if let value, !RoomRelay.valid(value) { return }
-        close()
+        let resume = value == recentCode ? TorBox.key(account: "Room host") : nil
+        close(forget: false)
+        if resume == nil { TorBox.remove(account: "Room host") }
         roomNotice = ""
-        hosts = value == nil
-        let path = value.map { "join/" + $0 } ?? "create"
+        code = value ?? ""
+        hosts = value == nil || resume != nil
+        var path = value.map { "join/" + $0 } ?? "create"
+        if let resume { path += "?resume=" + resume }
         openRoom(URL(string: "wss://192.0.2.1/" + path)!)
     }
 
-    func close() {
+    func close(forget: Bool = true) {
+        if forget {
+            forgetRoom()
+            if let socket = relaySocket {
+                relaySocket = nil
+                socket.send(.string("{\"kind\":\"leave\"}")) { _ in
+                    socket.cancel(with: .normalClosure, reason: nil)
+                }
+            }
+        }
+        requests.removeAll()
+        pendingVideo = ""
+        approvedVideo = nil
+        roomNotice = ""
         leaveHostedVoice()
         hostedVoiceKey = nil
         connectionTimer?.cancel()
@@ -307,7 +367,8 @@ final class WatchRoom: NSObject {
     private func didConnect() {
         guard !connected else { return }
         connectionTimer?.cancel()
-        code = ""
+        remember()
+        roomNotice = ""
         state = .connected
         send(["kind": "subtitles", "lang": lastCaption])
         let name = Self.clean(displayName, limit: 32)
@@ -354,10 +415,16 @@ final class WatchRoom: NSObject {
                     guard let self, relaySocket === socket else { return }
                     guard case .string(let text) = message else { continue }
                     switch text {
+                    case "{\"kind\":\"host-away\"}", "{\"kind\":\"room-empty\"}":
+                        disconnect()
+                        state = .waiting
+                        roomNotice = hosts ? "Waiting for friends…" : "Waiting for the host to return…"
+
                     case "{\"kind\":\"relay-ready\"}":
                         didConnect()
                     case "{\"kind\":\"relay-ended\"}":
-                        roomNotice = "Your friend left the room."
+                        forgetRoom()
+                        roomNotice = "The host ended the room."
                         relayPing?.cancel()
                         relayPing = nil
                         socket.cancel(with: .normalClosure, reason: nil)
@@ -371,6 +438,8 @@ final class WatchRoom: NSObject {
                            packet["kind"] == "room-code", let value = packet["code"], RoomRelay.valid(value) {
                             connectionTimer?.cancel()
                             code = value
+                            if let resume = packet["resume"] { try? TorBox.save(resume, account: "Room host") }
+                            remember()
                             state = .waiting
                         } else if connected {
                             if !receiveVoice(data) { receive(data) }
@@ -383,7 +452,7 @@ final class WatchRoom: NSObject {
                 relayPing = nil
                 connectionTimer?.cancel()
                 relaySocket = nil
-                if state == .waiting { roomNotice = "This code is no longer active. Create a new room." }
+                if state == .waiting { roomNotice = "Connection lost. Try rejoining." }
                 else if state == .connecting && !hosts { roomNotice = "Couldn’t join. Check the code or ask for a new one." }
                 else { roomNotice = "Connection lost. Please try again." }
                 code = ""
@@ -393,6 +462,8 @@ final class WatchRoom: NSObject {
     }
 
     private func disconnect() {
+        requests.removeAll()
+        pendingVideo = ""
         let wasConnected = connected
         if !friend.isEmpty { addActivity("\(friend) left the room.") }
         friend = ""
@@ -489,6 +560,16 @@ final class WatchRoom: NSObject {
         let millis = (message["time"] as? NSNumber)?.doubleValue ?? 0
         let time = min(86_400, max(0, millis.isFinite ? millis / 1000 : 0))
         switch kind {
+        case "ask-video" where hosts && connected:
+            guard let id = message["request"] as? String, let pin = message["pin"] as? String,
+                  let name = message["name"] as? String, requests.count < 16 else { return }
+            requests.append(VideoRequest(id: id, media: media, name: name, pin: pin))
+        case "video-pending" where !hosts:
+            if let pin = message["pin"] as? String { roomNotice = "Waiting for approval · Tell the host your number is " + pin }
+        case "video-answer" where !hosts && !media.isEmpty && media == pendingVideo && media == snapshot?.media:
+            pendingVideo = ""
+            approvedVideo = Self.allowedVideo(message["url"] as? String ?? "")
+            roomNotice = approvedVideo == nil ? "Video not shared. You can still chat or use your own copy." : ""
         case "party-profile" where connected:
             let name = Self.clean(message["name"] as? String ?? "", limit: 32)
             guard !name.isEmpty else { return }
@@ -496,7 +577,7 @@ final class WatchRoom: NSObject {
             friend = name
         case "party-chat" where connected:
             let text = Self.clean(message["text"] as? String ?? "", limit: 240)
-            let author = friend.isEmpty ? "Friend" : friend
+            let author = message["author"] as? String ?? (friend.isEmpty ? "Friend" : friend)
             if text.hasPrefix("[react:") && text.hasSuffix("]") {
                 let start = text.index(text.startIndex, offsetBy: 7)
                 let end = text.index(before: text.endIndex)
