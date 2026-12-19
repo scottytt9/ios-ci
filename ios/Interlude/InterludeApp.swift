@@ -146,7 +146,7 @@ private struct InterludeView: View {
 
             browsing(HistoryPage(store: history, play: openSelection, downloads: showDownloads,
                                  openFile: chooseVideoFile,
-                                 openLink: chooseVideoLink))
+                                 openLink: chooseVideoLink, live: { openLinkedVideo($0, shareLink:false) }))
                 .tabItem { Label("Library", systemImage: "books.vertical") }.tag(Page.library)
 
             browsing(ProfilePage(store: history, playback: playback, connections: connections, showConnections: $showConnections, importing: $importProfile))

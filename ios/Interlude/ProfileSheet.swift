@@ -154,8 +154,23 @@ struct ProfilePage: View {
                 }.disabled(busy)
 
                 Section("Private sync") {
-                    Text("Optional · Sync My List, ratings and viewing history through London. Only share the 4-character room invite with friends.")
+                    Text("Optional · Your private code gives full access to change your library and reconnect removed devices. Share only the four-character room invite.")
                     if store.syncLinked {
+                        if !store.devices.isEmpty {
+                            DisclosureGroup("Connected devices") {
+                                ForEach(store.devices) { device in
+                                    let name = device.name + " · " + String(device.id.suffix(4))
+                                    if device.current { Text(name + " · This device") }
+                                    else {
+                                        Menu(name) {
+                                            Button("Disconnect device", role:.destructive) {
+                                                Task { await store.syncLondon(revoke:device.id) }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         Button("Sync now") { Task { await store.syncLondon() } }
                         Button("Disconnect", role: .destructive) { store.unlinkLondon() }
                     } else {
@@ -170,7 +185,8 @@ struct ProfilePage: View {
                     if !store.syncStatus.isEmpty { Text(store.syncStatus).font(.footnote) }
                 }.disabled(store.syncing)
 
-                Section("Transfer profile") {
+                Section("Backup and transfer") {
+                    Text("Import merges your library. Imported ratings replace matching ratings.").font(.footnote)
                     Button("Save profile file", systemImage: "square.and.arrow.up") {
                         let profile = store.profile
                         run {

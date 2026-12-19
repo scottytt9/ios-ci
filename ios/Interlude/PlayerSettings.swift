@@ -127,7 +127,10 @@ struct PlayerSettings: View {
             Section("This video") {
                 if let imported = playback.importedCaptionName { choice(imported, selected: true) }
                 Button(action: playback.turnSubtitlesOff) {
-                    choice("Off", selected: !playback.subtitlesEnabled && !playback.findingSubtitles)
+                    choice("Off", selected: !playback.usingSubtitleDefaults && !playback.subtitlesEnabled && !playback.findingSubtitles)
+                }
+                Button(action: playback.useSubtitleDefaults) {
+                    choice("Automatic", selected: playback.usingSubtitleDefaults)
                 }
                 if playback.compatibility != nil {
                     ForEach(playback.compatibilityCaptions) { track in
@@ -151,10 +154,13 @@ struct PlayerSettings: View {
                         Text("Finding matching subtitles…").foregroundStyle(.secondary)
                     }
                 }
-                if !playback.usingSubtitleDefaults {
-                    Button("Use subtitle defaults", action: playback.useSubtitleDefaults)
-                }
             }
+            NavigationLink("More subtitle options") { subtitleOptions }
+        }.navigationTitle("Subtitles")
+    }
+
+    private var subtitleOptions: some View {
+        List {
             if playback.canAdjustSubtitleTiming {
                 Section("Timing") {
                     subtitleTiming
@@ -172,7 +178,7 @@ struct PlayerSettings: View {
                 languageDefaults
                 NavigationLink("Imported subtitle appearance") { captionStyle }
             }
-        }.navigationTitle("Subtitles")
+        }.navigationTitle("More subtitle options")
     }
 
     private var captionStyle: some View {

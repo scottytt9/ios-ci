@@ -276,6 +276,11 @@ enum ProtocolTests {
         }
 
         let film = title("movie", 1, "Night Train", "Crime", imdb: "tt123")
+        let fixture = URL(fileURLWithPath:CommandLine.arguments.dropFirst().first ?? "ios/Tests/Fixtures/profile-code.txt").deletingLastPathComponent().appendingPathComponent("ranking.json")
+        let rows = try! JSONDecoder().decode([[String:String]].self, from:Data(contentsOf:fixture))
+        let shared = rows.map { (title("movie", Int($0["id"]!)!, $0["title"]!, "Crime"), $0["tier"]!) }
+        let common = RecommendationProfile(entries:[], saved:[], ratings:shared, now:now)
+        precondition(common.plan(for:.movie).seeds.map(\.key) == ["movie:41"])
         let accidental = title("movie", 2, "Wrong Tap", "Western")
         let show = title("tv", 3, "Orbit", "Science Fiction")
         let saved = title("movie", 4, "Saved Film", "Drama", imdb: "tt124")

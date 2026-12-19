@@ -106,7 +106,8 @@ final class WatchRoom: NSObject {
             _ = sourceTracker.record(built, media: publishedMedia)
         } else {
             linkedSourceID = built.id
-            send(["kind": "control", "action": "source", "media": linked, "time": 0, "source": built.dictionary])
+            guard !hostOnly else { roomNotice = "Only the host can control playback."; return }
+        send(["kind": "control", "action": "source", "media": linked, "time": 0, "source": built.dictionary])
         }
     }
 
@@ -229,6 +230,33 @@ final class WatchRoom: NSObject {
         return url
     }
 
+    struct Member: Decodable, Identifiable {
+        let id, name: String
+        let host, buffering: Bool
+    }
+    private(set) var members: [Member] = []
+    private(set) var locked = false
+    private(set) var hostOnly = false
+    private(set) var pausedBy = ""
+    func manage(_ action: String, enabled: Bool = false, id: String = "") {
+        guard hosts else { return }
+        send(["kind":"moderate", "action":action, "enabled":enabled, "id":id])
+    }
+    func updateName() {
+        let name = Self.clean(displayName, limit: 32)
+        send(["kind":"party-profile", "name":name.isEmpty ? (hosts ? "Host" : "Friend") : name])
+    }
+    func checkRecent() async {
+        let saved = recentCode
+        guard !saved.isEmpty, let proof = UserDefaults.standard.string(forKey:"recent-proof") else { return }
+        var request = URLRequest(url: URL(string:"https://192.0.2.1/room-check")!, timeoutInterval:5)
+        request.httpMethod = "POST"
+        request.httpBody = try? JSONEncoder().encode(["code":saved, "proof":proof])
+        if let (data, _) = try? await Self.relaySession.data(for:request),
+           let reply = try? JSONDecoder().decode([String:Bool].self, from:data),
+           reply["active"] == false, saved == recentCode, relaySocket == nil { forgetRoom() }
+    }
+
     private func remember() {
         recentCode = code
         UserDefaults.standard.set(code, forKey: "recent-room")
@@ -236,6 +264,7 @@ final class WatchRoom: NSObject {
 
     func forgetRoom() {
         recentCode = ""
+        UserDefaults.standard.removeObject(forKey:"recent-proof")
         UserDefaults.standard.removeObject(forKey: "recent-room")
         TorBox.remove(account: "Room host")
     }
@@ -255,6 +284,7 @@ final class WatchRoom: NSObject {
     }
 
     func close(forget: Bool = true) {
+        members = []; locked = false; hostOnly = false; pausedBy = ""
         if forget {
             forgetRoom()
             if let socket = relaySocket {
@@ -325,6 +355,7 @@ final class WatchRoom: NSObject {
 
     func request(_ action: String, time: Double = 0) {
         guard connected, !hosts, !linked.isEmpty, linked == snapshot?.media, incomingSource == nil else { return }
+        guard !hostOnly else { roomNotice = "Only the host can control playback."; return }
         send(["kind": "control", "action": action, "media": linked, "time": Int64(max(0, time) * 1000)])
     }
 
@@ -437,11 +468,12 @@ final class WatchRoom: NSObject {
                            let packet = try? JSONSerialization.jsonObject(with: data) as? [String: String],
                            packet["kind"] == "room-code", let value = packet["code"], RoomRelay.valid(value) {
                             connectionTimer?.cancel()
+                            UserDefaults.standard.set(packet["proof"], forKey:"recent-proof")
                             code = value
                             if let resume = packet["resume"] { try? TorBox.save(resume, account: "Room host") }
                             remember()
                             state = .waiting
-                        } else if connected {
+                        } else if connected || state == .waiting {
                             if !receiveVoice(data) { receive(data) }
                         }
                     }
@@ -560,6 +592,16 @@ final class WatchRoom: NSObject {
         let millis = (message["time"] as? NSNumber)?.doubleValue ?? 0
         let time = min(86_400, max(0, millis.isFinite ? millis / 1000 : 0))
         switch kind {
+        case "roster":
+            struct Roster: Decodable { let members: [Member]; let locked, hostOnly: Bool; let pausedBy, code, proof: String }
+            guard let list = try? JSONDecoder().decode(Roster.self, from:payload), RoomRelay.valid(list.code) else { return }
+            members = list.members
+            locked = list.locked
+            hostOnly = list.hostOnly
+            pausedBy = list.pausedBy
+            code = list.code
+            UserDefaults.standard.set(list.proof, forKey:"recent-proof")
+            remember()
         case "ask-video" where hosts && connected:
             guard let id = message["request"] as? String, let pin = message["pin"] as? String,
                   let name = message["name"] as? String, requests.count < 16 else { return }

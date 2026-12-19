@@ -85,17 +85,17 @@ struct CataloguePage: View {
                         ContentUnavailableView {
                             Label(searchOnly ? "Search the catalogue" : "What would you like to watch?", systemImage: "film.stack")
                         } description: {
-                            Text(searchOnly ? "Connect TMDB to search movies, shows, and people." : "Only TMDB is needed to browse and get personalised picks. Open your own videos and links without an account.")
+                            Text(searchOnly ? "Connect TMDB to search movies, shows, and people." : "Play your own video or join friends without an account. TMDB adds the catalogue and personalised picks.")
                         } actions: {
                             VStack(spacing: 12) {
-                                Button("Connect TMDB", action: openConnections).buttonStyle(.borderedProminent)
                                 if !searchOnly {
-                                    HStack {
+                                    Menu("Open video", systemImage:"play.fill") {
                                         Button("Open file", systemImage: "folder", action: openFile)
                                         Button("Video link", systemImage: "link", action: openLink)
-                                    }.buttonStyle(.bordered)
-                                    Button("Import profile file", systemImage: "person.crop.circle.badge.plus", action: importProfile)
+                                    }.buttonStyle(.borderedProminent)
+                                    Button("Join or create a room", systemImage:"person.2", action:openRoom).buttonStyle(.bordered)
                                 }
+                                Button("Browse with TMDB", action:openConnections)
                             }
                         }
                     }
@@ -234,10 +234,10 @@ struct CataloguePage: View {
                 featured(feature)
             }
             ContinueWatchingShelf(history: history) { play($0, false) }
+            posterShelf("My List", items: history.list.filter { TitleRatings.key($0) != nil }.prefix(16).map { CatalogueTitle(snapshot: $0) })
             ForEach(RecommendationKind.allCases) { kind in
                 recommendationShelf(kind)
             }
-            posterShelf("My List", items: history.list.filter { TitleRatings.key($0) != nil }.prefix(16).map { CatalogueTitle(snapshot: $0) })
             posterShelf("Rediscover favourites", items: favourites)
             if current { posterShelf("Trending now", items: Array(titles.prefix(10)), ranked: true) }
             ForEach(Self.homeShelves, id: \.0) { section in

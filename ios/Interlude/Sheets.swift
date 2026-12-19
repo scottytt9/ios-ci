@@ -13,6 +13,7 @@ struct RoomPage: View {
     @State private var code = ""
     @State private var draft = ""
     @State private var joining = false
+    @State private var nickname = ""
     @State private var copied = false
     @FocusState private var enteringCode: Bool
     @AppStorage("interlude-friend-volume") private var friendVolume = 1.0
@@ -24,7 +25,7 @@ struct RoomPage: View {
                 if room.state == .idle || room.state == .disconnected {
                     Section {
                         VStack(spacing: 18) {
-                            Image(systemName: "person.2.fill").font(.largeTitle).foregroundStyle(Color.accentColor)
+                            Image(systemName: "person.2.fill").task { await room.checkRecent() }.font(.largeTitle).foregroundStyle(Color.accentColor)
                             if !joining, RoomRelay.valid(room.recentCode) {
                                 Button("Rejoin " + room.recentCode) { room.begin(invitation: room.recentCode) }.buttonStyle(.borderedProminent)
                                 Button("Forget this room") { room.forgetRoom() }.buttonStyle(.borderless)
@@ -65,7 +66,7 @@ struct RoomPage: View {
                     Section {
                         VStack(spacing: 18) {
                             Text("Your room code").font(.headline)
-                            Text(room.code).font(.system(size: 50, weight: .bold, design: .monospaced))
+                            Text(room.code).accessibilityLabel(room.code.map { String($0) }.joined(separator:" ")).font(.system(size: 50, weight: .bold, design: .monospaced))
                                 .tracking(8).textSelection(.enabled).minimumScaleFactor(0.6).lineLimit(1)
                             Text(room.hosts ? "Waiting for friends…" : "Waiting for the host to return…").foregroundStyle(.secondary)
                             HStack {
@@ -80,6 +81,9 @@ struct RoomPage: View {
                             Text("Friends can reuse this code while the room is open.").font(.footnote).foregroundStyle(.secondary)
                         }.frame(maxWidth: .infinity).padding(.vertical, 18)
                     }
+                }
+                if room.connected || room.state == .waiting {
+                    people
                 }
                 if room.connected {
                     if let request = room.requests.first {
@@ -97,6 +101,10 @@ struct RoomPage: View {
                         ShareLink(item: room.code) { Label("Room " + room.code + " · Invite friends", systemImage: "square.and.arrow.up") }
                         if !room.roomNotice.isEmpty { Text(room.roomNotice).font(.footnote) }
                     }
+                    if !room.hosts, let snapshot = room.snapshot, !snapshot.media.isEmpty, room.linked.isEmpty {
+                        Button("Ask host for video", action:room.askForVideo)
+                        if playback.hasVideo { Button("Use my open video") { room.link(); dismiss() } }
+                    }
                     voiceSection
                     if !room.friend.isEmpty { activityFeed }
                     if room.hosts, let share = room.offer, let title = share.title {
@@ -104,10 +112,6 @@ struct RoomPage: View {
                     }
                     if !room.hosts, room.linked.isEmpty, let share = room.snapshot, share.title != nil || share.source != nil {
                         Section { Button(share.title.map { "Open \($0.name)" } ?? "Open shared video") { openTitle(share) } }
-                    }
-                    if !room.hosts, playback.hasVideo, let snapshot = room.snapshot, snapshot.source == nil,
-                       !snapshot.media.isEmpty, room.linked.isEmpty {
-                        Section { Button("Sync this video") { room.link(); dismiss() } }
                     }
                     Section {
                         Toggle("Follow friend’s subtitle language", isOn: $room.followCaptions)
@@ -129,6 +133,37 @@ struct RoomPage: View {
             if connected { joining = false; code = ""; error = "" }
         }
         .onChange(of: friendVolume) { _, value in applyVoiceVolume(value) }
+    }
+
+    private var people: some View {
+        Section("In this room") {
+            if !room.pausedBy.isEmpty { Text("Paused by " + room.pausedBy).foregroundStyle(.secondary) }
+            ForEach(room.members) { member in
+                HStack {
+                    Text(member.name + (member.host ? " · Host" : ""))
+                    Spacer()
+                    if member.buffering { Text("Buffering").foregroundStyle(.secondary) }
+                    if room.hosts && !member.host {
+                        Menu("Manage", systemImage:"ellipsis.circle") {
+                            Button("Remove and change code", role:.destructive) { room.manage("remove", id:member.id) }
+                        }.labelStyle(.iconOnly)
+                    }
+                }
+            }
+            DisclosureGroup("Room options") {
+                HStack {
+                    TextField("Nickname", text:$nickname).onAppear { nickname = room.displayName }
+                    Button("Save") { room.displayName = WatchRoom.clean(nickname, limit:32); room.updateName() }
+                }
+                if room.hosts {
+                    Toggle("Lock room", isOn:Binding(get:{ room.locked }, set:{ room.manage("locked",enabled:$0) }))
+                    Toggle("Only I control playback", isOn:Binding(get:{ room.hostOnly }, set:{ room.manage("hostOnly",enabled:$0) }))
+                    Button("Change invite code") { room.manage("rotate") }
+                }
+            }
+            if room.locked { Text("Room locked · Unlock to let friends rejoin.") }
+            if room.hostOnly && !room.hosts { Text("Only the host can control playback.") }
+        }
     }
 
     private var voiceSection: some View {
@@ -389,7 +424,9 @@ struct HistoryPage: View {
     let downloads: () -> Void
     var openFile: (() -> Void)? = nil
     var openLink: (() -> Void)? = nil
-    private enum ViewMode: String, CaseIterable { case saved = "My List", history = "History" }
+    var live: (URL) -> Void
+    @State private var unsaved: HistoryEntry.Playback.Media?
+    private enum ViewMode: String, CaseIterable { case saved = "My List", history = "History", tiers = "Tiers" }
     @State private var mode = ViewMode.saved
     @State private var importing = false
     @State private var exporting = false
@@ -419,7 +456,14 @@ struct HistoryPage: View {
                             Button("Dismiss", systemImage: "xmark") { self.removed = nil }.labelStyle(.iconOnly)
                         }.padding(.horizontal)
                     }
-                    if mode == .saved { savedGrid }
+                    if let unsaved {
+                        Button("Undo removal · " + unsaved.title) {
+                            if !store.list.contains(where:{ $0.key == unsaved.key }) { store.toggleSaved(unsaved) }
+                            self.unsaved = nil
+                        }.padding(.horizontal)
+                    }
+                    if mode == .tiers { tierList }
+                    else if mode == .saved { savedGrid }
                     else { historyList }
                     if !message.isEmpty { Text(message).font(.footnote).foregroundStyle(.secondary).padding(.horizontal) }
                 }.padding(.vertical)
@@ -429,6 +473,7 @@ struct HistoryPage: View {
             .toolbar {
                 Menu {
                     Button("Downloads", systemImage: "tray.full", action: downloads)
+                    NavigationLink("Live TV & guide") { FamilyGuide(play:live) }
                     if let openFile { Button("Open from Files", systemImage: "folder", action: openFile) }
                     if let openLink { Button("Open video link", systemImage: "link", action: openLink) }
                     Divider()
@@ -444,6 +489,33 @@ struct HistoryPage: View {
             case .failure: message = "Couldn’t export watch history."
             }
         }
+    }
+
+    private var tierList: some View {
+        let _ = TraktSync.shared.ratingRevision
+        let ratings = TitleRatings.all()
+        let labels = ["S":"All-timer","A":"Loved it","B":"Liked it","C":"Mixed","D":"Hard pass"]
+        let keys = ["S","A","B","C","D"]
+        return VStack(alignment:.leading, spacing:14) {
+            ForEach(keys, id:\.self) { key in
+                let rows = ratings.filter { $0.tier == key }.map { $0.media }
+                Text((labels[key] ?? key) + " · \(rows.count)").font(.headline)
+                ForEach(rows, id:\.key) { media in
+                    HStack {
+                        NavigationLink { CatalogueDetail(item:CatalogueTitle(snapshot:media), history:store, play:play) } label: { Text(media.title).multilineTextAlignment(.leading) }
+                        Spacer()
+                        Menu("Edit rating", systemImage:"ellipsis.circle") {
+                            ForEach(keys, id:\.self) { tier in
+                                Button(labels[tier] ?? tier) { TraktSync.shared.rate(media, tier:tier) }
+                            }
+                            Button("Clear rating", role:.destructive) { TraktSync.shared.rate(media, tier:"") }
+                        }.labelStyle(.iconOnly)
+                    }
+                }
+                Divider()
+            }
+            if ratings.isEmpty { Text("Rate a film or show to add it here.").foregroundStyle(.secondary) }
+        }.padding(.horizontal)
     }
 
     private var savedGrid: some View {
@@ -465,7 +537,7 @@ struct HistoryPage: View {
                             Button { play(.init(id: item.key, media: item, label: nil, episode: nil), false) } label: { poster(item) }
                                 .buttonStyle(.plain)
                                 .contextMenu {
-                                    Button("Remove from My List", systemImage: "bookmark.slash", role: .destructive) { store.toggleSaved(item) }
+                                    Button("Remove from My List", systemImage: "bookmark.slash", role: .destructive) { unsaved = item; store.toggleSaved(item) }
                                     Button("Copy title", systemImage: "doc.on.doc") { UIPasteboard.general.string = item.title }
                                 }
                         }
@@ -557,5 +629,119 @@ struct HistoryPage: View {
             } catch { message = "Choose a watch-history JSON file exported by Interlude." }
         case .failure: message = "Couldn’t open this watch-history file."
         }
+    }
+}
+
+private struct FamilyGuide: View {
+    let play: (URL) -> Void
+    @State private var playlist = TorBox.key(account:"TV playlist") ?? ""
+    @State private var guide = TorBox.key(account:"TV guide") ?? ""
+    @State private var channels: [TVChannel] = []
+    @State private var query = ""
+    @State private var status = ""
+    @State private var loading = false
+    var body: some View {
+        List {
+            Section {
+                DisclosureGroup("Your playlist") {
+                    SecureField("HTTPS M3U playlist", text:$playlist)
+                    SecureField("Optional HTTPS XMLTV guide", text:$guide)
+                    Button("Save and refresh") { Task { await refresh() } }.disabled(loading)
+                    Button("Forget playlist", role:.destructive) {
+                        playlist = ""; guide = ""; channels = []; status = ""
+                        TorBox.remove(account:"TV playlist"); TorBox.remove(account:"TV guide")
+                    }.disabled(loading)
+                }.textInputAutocapitalization(.never).autocorrectionDisabled()
+                if loading { ProgressView() }
+                if !status.isEmpty { Text(status).foregroundStyle(.secondary) }
+            }
+            ForEach(channels.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }) { row in
+                Button { play(row.url) } label: {
+                    VStack(alignment:.leading) {
+                        Text(row.name)
+                        if let now = row.now { Text(now).font(.caption).foregroundStyle(.secondary) }
+                    }
+                }
+            }
+        }.navigationTitle("Live TV").searchable(text:$query)
+        .task { if !playlist.isEmpty && channels.isEmpty { await refresh() } }
+    }
+    private func refresh() async {
+        guard !loading else { return }
+        loading = true; defer { loading = false }
+        do {
+            let result = try await TVChannel.load(playlist, guide)
+            try TorBox.save(playlist, account:"TV playlist")
+            try TorBox.save(guide, account:"TV guide")
+            channels = result
+            status = result.isEmpty ? "No HTTPS channels found." :
+                (!guide.isEmpty && !result.contains { $0.now != nil } ? "Guide unavailable. Channels are ready." : "")
+        } catch { status = "Check your HTTPS playlist and try again." }
+    }
+}
+
+private struct TVChannel: Identifiable {
+    let id: Int
+    let name: String
+    let url: URL
+    let now: String?
+    static func fetch(_ raw: String) async throws -> Data {
+        guard let url = URL(string:raw), url.scheme == "https", url.host != nil else { throw URLError(.badURL) }
+        let (bytes, response) = try await URLSession(configuration:.ephemeral).bytes(from:url)
+        guard (response as? HTTPURLResponse)?.statusCode == 200, response.url?.scheme == "https" else { throw URLError(.badServerResponse) }
+        var data = Data()
+        for try await byte in bytes {
+            guard data.count < 12_000_000 else { throw URLError(.dataLengthExceedsMaximum) }
+            data.append(byte)
+        }
+        return data
+    }
+    static func load(_ playlist:String, _ guide:String) async throws -> [Self] {
+        let data = try await fetch(playlist)
+        var shows: [String:String] = [:]
+        if !guide.isEmpty, let xml = try? await fetch(guide), xml.range(of:Data("<!ENTITY".utf8)) == nil {
+            let parser = XMLParser(data:xml)
+            let delegate = TVSchedule()
+            parser.delegate = delegate
+            if parser.parse() { shows = delegate.shows }
+        }
+        var result: [Self] = []
+        var info = ""
+        for line in String(decoding:data, as:UTF8.self).split(whereSeparator:{ $0.isNewline }) {
+            if line.hasPrefix("#EXTINF:") { info = String(line); continue }
+            if line.hasPrefix("#") { continue }
+            defer { info = "" }
+            guard !info.isEmpty, let url = URL(string:String(line)), url.scheme == "https", url.host != nil else { continue }
+            let key = info.components(separatedBy:"tvg-id=\"").dropFirst().first?.components(separatedBy:"\"").first ?? ""
+            let name = info.components(separatedBy:",").last ?? "Channel"
+            result.append(Self(id:result.count, name:name, url:url, now:shows[key]))
+            if result.count >= 5000 { break }
+        }
+        return result
+    }
+}
+
+private final class TVSchedule: NSObject, XMLParserDelegate {
+    var shows: [String:String] = [:]
+    private var channel: String?
+    private var title: String?
+    private let now = Date()
+    private let format: DateFormatter = {
+        let value = DateFormatter()
+        value.locale = Locale(identifier:"en_US_POSIX")
+        value.dateFormat = "yyyyMMddHHmmss Z"
+        return value
+    }()
+    func parser(_ parser:XMLParser, didStartElement name:String, namespaceURI:String?, qualifiedName:String?, attributes attrs:[String:String]) {
+        if name == "programme" {
+            channel = nil
+            if let start = format.date(from:attrs["start"] ?? ""), start <= now,
+               let stop = format.date(from:attrs["stop"] ?? ""), now < stop { channel = attrs["channel"] }
+        } else if name == "title", channel != nil { title = "" }
+    }
+    func parser(_ parser:XMLParser, foundCharacters string:String) { title?.append(string) }
+    func parser(_ parser:XMLParser, didEndElement name:String, namespaceURI:String?, qualifiedName:String?) {
+        if name == "title", let channel { shows[channel] = title; title = nil }
+        if name == "programme" { channel = nil }
     }
 }

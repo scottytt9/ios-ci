@@ -650,8 +650,11 @@ final class TraktSync {
     }
 
     func rate(_ media: HistoryEntry.Playback.Media, thumbs: Int) {
+        rate(media, tier: TitleRatings.tier(forThumbs: thumbs, current: ""))
+    }
+
+    func rate(_ media: HistoryEntry.Playback.Media, tier: String) {
         guard let key = TitleRatings.key(media) else { return }
-        let tier = TitleRatings.tier(forThumbs: thumbs, current: "")
         TitleRatings.setTier(key, tier, media: media)
         if connected {
             var edits = UserDefaults.standard.dictionary(forKey: "trakt-rating-edits") as? [String: Int64] ?? [:]

@@ -121,19 +121,22 @@ final class HistoryStore {
         var revision: String? = nil
     }
 
+    struct Device: Decodable, Identifiable { let id, name: String; let current: Bool }
+    private(set) var devices: [Device] = []
     private(set) var syncLinked = TorBox.key(account: "Private sync") != nil
     private(set) var syncing = false
     private(set) var syncStatus = ""
 
     func unlinkLondon() {
         guard !syncing else { return }
+        devices = []
         TorBox.remove(account: "Private sync")
         UserDefaults.standard.removeObject(forKey: "private-sync-base")
         syncLinked = false
         syncStatus = "Disconnected. Your library is still here."
     }
 
-    func syncLondon(code: String? = nil) async {
+    func syncLondon(code: String? = nil, revoke: String? = nil) async {
         guard !syncing, let secret = code ?? TorBox.key(account: "Private sync") else { return }
         guard secret.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil else {
             syncStatus = "Check your private sync code."
@@ -157,15 +160,27 @@ final class HistoryStore {
             if code == nil && previousUpload == payload {
                 request.httpBody = try encoder.encode(["probe": syncRevision])
             } else { request.httpBody = payload }
+            var body = try JSONSerialization.jsonObject(with: request.httpBody!) as? [String:Any] ?? [:]
+            if let revoke { body = ["revoke":revoke] }
+            body["device"] = "iPhone"
+            request.httpBody = try JSONSerialization.data(withJSONObject:body)
             let (data, response) = try await URLSession.shared.data(for: request)
             guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw ProfileError.invalid }
+            struct Session: Decodable { let credential: String?; let devices: [Device]? }
+            let session = try JSONDecoder().decode(Session.self, from:data)
+            if let credential = session.credential {
+                try TorBox.save(credential, account:"Private sync")
+                syncLinked = true
+            }
+            devices = session.devices ?? []
+            if revoke != nil { syncStatus = "Device disconnected."; return }
             if let probe = try JSONSerialization.jsonObject(with: data) as? [String: Any], probe["unchanged"] as? Bool == true {
                 syncStatus = "Synced at " + Date().formatted(date: .omitted, time: .shortened)
                 return
             }
             let next = try JSONDecoder().decode(SyncLibrary.self, from: data)
             guard next.history.isValid, next.list.allSatisfy({ ProfileFile.validID($0.key) }) else { throw ProfileError.invalid }
-            if code != nil {
+            if code != nil && session.credential == nil {
                 try TorBox.save(secret, account: "Private sync")
                 syncLinked = true
             }
